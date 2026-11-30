@@ -1,8 +1,19 @@
 const { validateChoices } = require('./validate-choices');
 const { productNameFromFile } = require('./catalog');
 const { removeVideoFromBatch,selectVideo,assertAiOptimizationOff,errorMessage } = require('./platform');
+
+async function matchesConfirmedBatch(frame, choices) {
+  const expected = choices.map(item => item.file.trim()).sort();
+  const rows = await frame.locator('.batchItemWrap').evaluateAll(elements => elements.map(row => ({
+    file: row.querySelector('.batchItemTitle')?.textContent.trim(),
+    uploaded: row.querySelector('.batchItemStatus')?.textContent.trim() === '已上传',
+  })));
+  return rows.length === expected.length && rows.every(row => row.file && row.uploaded) &&
+    rows.map(row => row.file).sort().every((file, index) => file === expected[index]);
+}
+
 /** Verify the entire visible batch. Publishing is opt-in and never retried here. */
-async function finalizeBatch(page, choices, { publish = false } = {}) {
+async function finalizeBatch(page, choices, { publish = false, beforeClick } = {}) {
  validateChoices(choices);
   if (!choices.length || new Set(choices.map(x => x.file)).size !== choices.length)
     throw new Error('批次为空或包含重复视频');
@@ -37,21 +48,32 @@ async function finalizeBatch(page, choices, { publish = false } = {}) {
       await assertAiOptimizationOff(f);
       verified.push(item.file);
     } catch (error) {
-      const removed=await removeVideoFromBatch(f,item.file);
+      const removed=!publish && await removeVideoFromBatch(f,item.file);
       failed.push({file:item.file,stage:'发布前核验',error:errorMessage(error),removed});
     }
   }
   const verifiedChoices=choices.filter(item=>verified.includes(item.file));
+  const blocked = () => ({status:'blocked',clicked:false,verified,choices:verifiedChoices,failed});
   const remainingText=await f.locator('#root').innerText();
   const remainingCount=Number(remainingText.match(/批量发布\s*[（(](\d+)\/100/)?.[1]);
   if(failed.some(item=>!item.removed)||remainingCount!==verifiedChoices.length||
      await f.locator('.batchItemWrap').getByText('已上传',{exact:true}).count()!==remainingCount)
-    return {status:'blocked',clicked:false,verified,choices:verifiedChoices,failed};
+    return blocked();
   if(!verifiedChoices.length)return {status:'no_success',clicked:false,verified,choices:[],failed};
   const button = f.getByRole('button', { name: '批量发布', exact: true });
-  if (await button.count() !== 1 || !await button.isEnabled())
-    return {status:'blocked',clicked:false,verified,choices:verifiedChoices,failed};
+  const buttonReady = async () => await button.count() === 1 && await button.isEnabled();
+  if (!await buttonReady()) return blocked();
   if (!publish) return { status: 'ready_for_publish', clicked: false, verified, choices:verifiedChoices, failed };
+  if (!await matchesConfirmedBatch(f, choices)) return blocked();
+  if (beforeClick) {
+    await beforeClick();
+    // The page can change while the caller writes the pending record.
+    try {
+      if (!await matchesConfirmedBatch(f, choices) || !await buttonReady()) return blocked();
+    } catch {
+      return blocked();
+    }
+  }
   await button.click();
   // A click is not proof of publication. The caller must inspect the platform result.
   return { status: 'publish_clicked_requires_result_verification', clicked: true, verified, choices:verifiedChoices, failed };

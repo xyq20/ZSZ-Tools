@@ -152,7 +152,37 @@ let returnRateConfigured=false,hasReturnRateResult=false;
 let erpRules=null,erpRulesReady=false,erpSchedule=null,erpStopping=false;
 let busy=false,currentTask=null,localTool=null,hasBook=false,hasPrices=false,hasFillablePrices=false,hasReport=false,hasMonthlyBook=false,hasMonthlyPreview=false,hasMonthlyReport=false,canSaveMonthly=false,hasStockBook=false;
 const statusFor=tool=>document.getElementById(tool+'-progress');
-function refreshActions(){const locked=busy||Boolean(currentTask);for(const b of document.querySelectorAll('[data-job]'))b.disabled=locked;refreshSoutuActions();refreshErpRulesActions(locked);document.getElementById('return-rate-start').disabled=locked||!returnRateReady();document.getElementById('return-rate-reveal').disabled=locked||!hasReturnRateResult;document.getElementById('taobao-reminders-enabled').disabled=locked||independentReminder;document.getElementById('sycm-start').disabled=locked||!hasSycmBook;document.getElementById('sycm-results').disabled=locked;document.getElementById('taobao-prepare').disabled=locked||!hasTaobaoFolder;document.getElementById('taobao-publish').disabled=locked||!taobaoReady;document.getElementById('price-query').disabled=locked||!hasBook;document.getElementById('price-save').disabled=locked||!hasFillablePrices;document.getElementById('price-export').disabled=locked||!hasPrices;document.getElementById('report-export').disabled=locked||!hasReport;document.getElementById('taobao-stock-start').disabled=locked||!hasStockBook;for(const [id,ready] of [['monthly-preview',hasMonthlyBook],['monthly-save',canSaveMonthly],['monthly-export',hasMonthlyPreview],['monthly-reports',hasMonthlyReport]])document.getElementById(id).disabled=locked||!ready;}
+function renderTaobaoTaskHint(locked){
+ const hint=document.getElementById('taobao-task-hint');
+ const action=currentTask?.action;
+ const name=projects.get(currentTask?.tool||localTool)?.name;
+ const label={
+  'erp-stock-rules-scheduled':'定时上传',
+  'taobao-reminders-scheduled':'定时巡检',
+ }[action]||document.getElementById(action)?.textContent.trim();
+ const waiting={
+  'taobao-choose':'正在等待选择视频目录。请完成或关闭目录选择窗口。',
+  'taobao-publish':'正在确认或提交发布，请查看工具箱弹窗或千牛窗口。',
+ }[action];
+ const message=locked?(waiting||`${name?'「'+name+'」':'工具箱'}正在执行${label?'「'+label+'」':'任务'}，完成后可继续。`):'';
+ if(hint.textContent!==message)hint.textContent=message;
+ hint.hidden=!locked;
+}
+function refreshActions(){
+ const locked=busy||Boolean(currentTask);
+ for(const button of document.querySelectorAll('[data-job]'))button.disabled=locked;
+ renderTaobaoTaskHint(locked);
+ refreshSoutuActions();
+ refreshErpRulesActions(locked);
+ for(const [id,ready] of [
+  ['return-rate-start',returnRateReady()],['return-rate-reveal',hasReturnRateResult],
+  ['taobao-reminders-enabled',!independentReminder],['sycm-start',hasSycmBook],['sycm-results',true],
+  ['taobao-prepare',hasTaobaoFolder],['taobao-publish',taobaoReady],
+  ['price-query',hasBook],['price-save',hasFillablePrices],['price-export',hasPrices],
+  ['report-export',hasReport],['taobao-stock-start',hasStockBook],['monthly-preview',hasMonthlyBook],
+  ['monthly-save',canSaveMonthly],['monthly-export',hasMonthlyPreview],['monthly-reports',hasMonthlyReport],
+ ])document.getElementById(id).disabled=locked||!ready;
+}
 async function call(action,...args){if(!window.desktop?.business)throw Error('请在新版桌面程序中使用此功能');const r=await window.desktop.business(action,...args);if(!r.ok)throw Error(r.error);return r.data;}
 async function run(tool,fn){
  if(busy||currentTask)return;
@@ -162,7 +192,12 @@ async function run(tool,fn){
  refreshActions();
  try{await fn();}
  catch(error){statusFor(tool).textContent=error.message;}
- finally{busy=false;localTool=null;diagnostics.setJob(currentTask);refreshActions();refreshToolWhenIdle();}
+ finally{
+  busy=false;
+  localTool=null;
+  renderTask(currentTask);
+  syncTaskState();
+ }
 }
 function table(target,headers,rows,totals){const root=document.getElementById(target);root.replaceChildren();const t=document.createElement('table'),head=document.createElement('thead'),tr=document.createElement('tr');headers.forEach(x=>{const th=document.createElement('th');th.textContent=x;tr.append(th);});head.append(tr);t.append(head);const body=document.createElement('tbody');for(const row of rows){const r=document.createElement('tr');for(const value of row){const cell=document.createElement('td');cell.textContent=value??'';r.append(cell);}body.append(r);}t.append(body);if(totals){const foot=document.createElement('tfoot'),r=document.createElement('tr');totals.forEach((value,i)=>{const cell=document.createElement(i===0?'th':'td');if(i===0)cell.scope='row';cell.textContent=value;r.append(cell);});foot.append(r);t.append(foot);}root.append(t);}
 window.desktop?.onProgress(({ tool, message, batch }) => {
@@ -888,15 +923,36 @@ const diagnostics=setupDiagnostics({tools:projects,request:call,toast(message){
  toastTimeout=setTimeout(()=>{target.hidden=true;},2500);
 }});
 let toastTimeout;
-let taskEventSeen=false;
+let taskStateRevision=0,taskStateCheck=null;
 function renderTask(task){
  currentTask=task;
  diagnostics.setJob(task||(localTool?{tool:localTool}:null));
  refreshActions();
  refreshToolWhenIdle();
 }
-window.desktop?.onBusy?.(task=>{taskEventSeen=true;renderTask(task);});
-if(window.desktop?.business)call('task-state').then(task=>{if(!taskEventSeen)renderTask(task);}).catch(()=>{});
+function syncTaskState(){
+ if(!window.desktop?.business)return;
+ const revision=++taskStateRevision;
+ const check=call('task-state').then(task=>{
+  // An older snapshot must not overwrite a newer task event or snapshot.
+  if(revision===taskStateRevision)renderTask(task);
+ }).catch(()=>{}).finally(()=>{
+  if(taskStateCheck===check)taskStateCheck=null;
+ });
+ taskStateCheck=check;
+}
+window.desktop?.onBusy?.(task=>{
+ taskStateRevision++;
+ renderTask(task);
+});
+if(window.desktop?.business){
+ window.addEventListener('focus',syncTaskState);
+ setInterval(()=>{
+  // Recover if the last notification belonged to a background task that has ended.
+  if(currentTask&&!busy&&!taskStateCheck)syncTaskState();
+ },2000);
+ syncTaskState();
+}
 window.desktop?.updateState?.().then(renderUpdate).catch(()=>{});
 
 // Report readiness after all page handlers are registered and the controls have been painted.
