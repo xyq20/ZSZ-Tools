@@ -68,7 +68,7 @@
     },
     "taobao": {
       "source": "../../../Documents/ChatGPT/淘宝素材上传（谭）",
-      "commit": "76eb7c43570052f71118cd7e25c1c309506dd712",
+      "commit": "e1a2ddb6c42443bf771433825de92a39708d8c40",
       "dirty": false,
       "files": {
         "scripts/fill-batch.js": {
@@ -97,7 +97,7 @@
         },
         "scripts/catalog.js": {
           "target": "modules/taobao/scripts/catalog.js",
-          "sha256": "924c1249c2ce4491ad497c760161b2a1018dc7f21f85ad8efe23a6ccc495260d"
+          "sha256": "a96ac66386746394389eed84d56dac6127062a74da9338cbede498ccad4afee2"
         },
         "scripts/model.js": {
           "target": "modules/taobao/scripts/model.js",
@@ -125,7 +125,7 @@
         },
         "test/workflow.test.js": {
           "target": "test/taobao-core.test.cjs",
-          "sha256": "3268b497c23e58dc02354437a5409c30dd4207c8f9e64fa51754d9b98494674b"
+          "sha256": "850fa276b174c3927414603c82470ebb2d1e8b67744b740c81533a3c7b7af5ee"
         },
         "test/validate-choices.test.js": {
           "target": "test/taobao-validation.test.cjs",

@@ -1,5 +1,5 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
-const {scanFolder,productQuery,productNameFromFile,matchProducts}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'catalog');
+const {scanFolder,productQuery,productNameFromFile,productSearchQueries,matchProducts}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'catalog');
 const {generateChoices,validTopic}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'model');
 const {assertRunnable,readState,writeState}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'state');
 const {searchProductResults}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'platform');
@@ -56,6 +56,20 @@ test('an upgraded product matches separator variations but excludes the original
  assert.deepEqual(matchProducts([{id:'5',title:'【劳动节40】皮带'}],'劳动节4.0皮带'),[]);
 });
 
+test('middle dots have a space-separated search fallback without widening the product match',()=>{
+ const cases=[
+  ['殿堂·中 1.mp4','殿堂·中','殿堂 中','殿堂·高'],
+  ['哥伦班·素板.mp4','哥伦班·素板','哥伦班 素板','哥伦班'],
+  ['战术裤•升级版 1.mp4','战术裤•升级版','战术裤 升级版','战术裤'],
+ ];
+ for(const [file,original,fallback,other] of cases){
+  assert.deepEqual(productSearchQueries(file),[original,fallback]);
+  const candidates=[{id:'1',title:`【${other}】相似款`},{id:'2',title:`【${original}】商品`}];
+  assert.deepEqual(matchProducts(candidates,productQuery(file)),[candidates[1]]);
+ }
+ assert.deepEqual(productSearchQueries('劳动节4.0皮带.mp4'),['劳动节4.0皮带','劳动节4.0']);
+});
+
 test('folder scan is read only, handles unnumbered names and excludes marked files',async()=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'tb-scan-'));
  try{
@@ -97,7 +111,6 @@ test('activity minimum video duration is enforced before filling',()=>{
 });
 
 test('real filenames preserve versions and strip separated sequence and author notes',()=>{
- const {productSearchQueries,matchProducts}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'catalog');
  for(const [file,expected] of [['弹壳 2 亿棠.mp4','弹壳'],['地下拳手夹克 4 亿棠.mp4','地下拳手夹克'],['四驱 1 某某.mp4','四驱'],['劳动节4.0皮带.mp4','劳动节4.0皮带'],['劳动节4.0.mp4','劳动节4.0'],['xx1xx.mp4','xx1xx']])assert.equal(productQuery(file),expected);
  assert.deepEqual(productSearchQueries('地下拳手夹克 5 亿棠.mp4'),['地下拳手夹克','地下拳手']);
  const candidates=[{id:'123',title:'【劳动节4.0】NEIGBORL 牛皮皮带'},{id:'456',title:'【劳动节3.0】NEIGBORL 牛皮皮带'}];

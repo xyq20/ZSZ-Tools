@@ -14,7 +14,12 @@ function productQuery(file){return productNameFromFile(file);}
 function productSearchQueries(file){
  const query=productQuery(file);
  const withoutCategory=query.replace(/(?:夹克|皮带)$/u,'');
- return [...new Set([query,withoutCategory].filter(Boolean))];
+ // Qianniu can return no candidates for a literal middle dot in a product name.
+ const variants=[query,withoutCategory].flatMap(value=>[
+  value,
+  value.replace(/\s*[·•‧・]+\s*/gu,' ').trim(),
+ ]);
+ return [...new Set(variants.filter(Boolean))];
 }
 function matchProducts(candidates,query){
  // A middle dot in a shop alias can be a space in the video filename.
