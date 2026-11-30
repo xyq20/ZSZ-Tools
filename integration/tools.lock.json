@@ -182,7 +182,7 @@
     },
     "taobao-reminders": {
       "source": "../../../Documents/ChatGPT/淘宝7天提醒（谭）",
-      "commit": "4019cf3ae4e52d66d7b3c485a30f6685da096bb0",
+      "commit": "40cf5e9eb5f3ce35e2674a43b6658734dc490258",
       "dirty": false,
       "files": {
         "qianniu.py": {
@@ -191,7 +191,7 @@
         },
         "remind.py": {
           "target": "business/taobao-reminders-python/remind.py",
-          "sha256": "1c80e332c919ca218d44b7f1725df13a50f139d3baed3f8102311da9f99c6503"
+          "sha256": "e8a133baaa5392e8e4def10de77f82a7ead635ce1ea1a628d211e7f892643bc4"
         }
       }
     },
