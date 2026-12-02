@@ -302,9 +302,13 @@ function renderErpSchedule(schedule){
   }
   const unit={seconds:'秒',minutes:'分钟',hours:'小时'}[schedule.unit];
   const state={pending:'等待下一轮',running:'执行中',stopping:'即将停止',review:'请核对结果',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
-  const next=waiting?new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
-   day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(schedule.nextAt):'';
-  status.textContent=[schedule.count&&`间隔 ${schedule.count} ${unit}`,state,next&&('下次北京时间 '+next),schedule.message].filter(Boolean).join(' · ');
+  const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
+   day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+  const next=waiting?'下次北京时间 '+clock.format(schedule.nextAt):'';
+  const round=schedule.round&&!waiting?`第 ${schedule.round.number} 轮`:'';
+  const resultLabel=schedule.resultRound?`下方结果为第 ${schedule.resultRound.number} 轮（${clock.format(schedule.resultRound.finishedAt)}）`
+   :schedule.results?.length?'下方为旧版保存的结果（未记录轮次和时间）':'';
+  status.textContent=[schedule.count&&`间隔 ${schedule.count} ${unit}`,state,round,next,schedule.message,resultLabel].filter(Boolean).join(' · ');
   const results=new Map((schedule.results||[]).map(row=>[row.number,row.status]));
   for(const rule of schedule.rules||[]){
    const row=document.createElement('li');

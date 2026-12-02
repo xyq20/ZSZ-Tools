@@ -5,7 +5,8 @@ const {setTimeout: delay} = require('node:timers/promises');
 const {runtimePaths, runPython} = require('./monthly.cjs');
 const {createErpStockSchedule, parseInterval} = require('./erp-stock-schedule.cjs');
 
-const ERP_ORIGIN = 'https://erpa.superboss.cc';
+const ERP_COOKIE_DOMAINS = new Set(['superboss.cc',
+  'erpa.superboss.cc', 'erpb.superboss.cc', 'erp.superboss.cc', 'viperp.superboss.cc']);
 const CAPACITY_RETRY_SECONDS = 180;
 
 function ruleKey(rule) {
@@ -47,7 +48,7 @@ function selectedRules(rules, numbers) {
 }
 
 function chromeCookies(cookies) {
-  return cookies.map(cookie => {
+  return cookies.filter(cookie => ERP_COOKIE_DOMAINS.has(cookie.domain?.replace(/^\./, '').toLowerCase())).map(cookie => {
     const {name, value, domain, path: cookiePath, httpOnly, secure, sameSite, expirationDate} = cookie;
     const policy = {strict: 'Strict', lax: 'Lax', no_restriction: 'None'}[sameSite];
     return {
@@ -58,7 +59,7 @@ function chromeCookies(cookies) {
   });
 }
 
-function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress, notifySchedule = () => {},
+function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress, onPage = () => {}, notifySchedule = () => {},
   runner = runPython, waitForRetry = delay}) {
   const root = path.join(app.getPath('userData'), 'erp-stock-rules');
   const output = path.join(root, '全部上传规则.csv');
@@ -78,8 +79,11 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
   async function execute(job, onProgress = data => progress(data.message)) {
     const hasExisting = await fs.stat(existing).then(entry => entry.isDirectory(), () => false);
     const profile = hasExisting ? existing : path.join(root, 'chrome');
-    const cookies = hasExisting ? [] : chromeCookies(await getCookies(ERP_ORIGIN));
-    return runner(paths, {...job, profile, cookies}, onProgress, {label: '库存规则'});
+    const cookies = await getCookies().then(chromeCookies, () => []);
+    return runner(paths, {...job, profile, cookies}, data => {
+      if (data.erpPage) onPage(data.erpPage);
+      if (typeof data.message === 'string') onProgress(data);
+    }, {label: '库存规则'});
   }
 
   async function runBatch(job, stopping = () => false) {

@@ -379,6 +379,32 @@ test('registerReadOnly rejects foreign senders and redacts thrown errors',async(
  await assert.rejects(handlers['business-toolkit-overview'](good),/非法调用来源/);
 });
 
+test('stock diagnostics keep page stage and result round without copying secrets or rule names',async t=>{
+ const root=await temporary(t),directory=path.join(root,'logs');
+ const page={host:'erpb.superboss.cc',stage:'rules_page',listStatus:503,loginReuse:'restored',url:'https://erpb.superboss.cc/?token=PRIVATE'};
+ const activity=createActivity({directory,persist:true});
+ activity.record({action:'erp-stock-rules-scheduled',tool:'erp-stock-rules',ok:false,ms:12,error:'读取规则失败',erpPage:page});
+ activity.record({action:'erp-stock-rules-list',tool:'erp-stock-rules',ok:false,ms:5,error:'读取规则失败',
+  erpPage:{host:page.url,stage:'outside',listStatus:999,loginReuse:'PRIVATE'}});
+ await activity.flush();
+ const log=await fs.readFile(path.join(directory,'toolkit-errors.log'),'utf8');
+ assert.ok(!log.includes('PRIVATE'));
+ const disk=await activity.errors();
+ assert.deepEqual(disk[0].erpPage,{host:null,stage:'outside',listStatus:null});
+ assert.deepEqual(disk[1].erpPage,{host:'erpb.superboss.cc',stage:'rules_page',listStatus:503,loginReuse:'restored'});
+ const stamp=Date.UTC(2026,11,2,1);
+ const {diagnostics}=setup(root,{getRunning:()=>({tool:'erp-stock-rules',action:'erp-stock-rules-list',since:stamp,erpPage:page}),
+  extra:{stockSchedule:()=>({state:'review',round:{number:2,startedAt:stamp+3600000},
+   resultRound:{number:1,startedAt:stamp,finishedAt:stamp+12000},
+   results:[{number:1,status:'快麦已受理'}],rules:[{name:'PRIVATE_RULE'}]})}});
+ const snapshot=await diagnostics.snapshot();
+ assert.deepEqual(snapshot.running.erpPage,disk[1].erpPage);
+ assert.equal(snapshot.stockSchedule.current.number,2);
+ assert.deepEqual(snapshot.stockSchedule.result,{number:1,startedAt:'2026-12-02T01:00:00.000Z',finishedAt:'2026-12-02T01:00:12.000Z'});
+ assert.deepEqual(snapshot.stockSchedule.counts,{accepted:1,total:1});
+ assert.ok(!JSON.stringify(snapshot).includes('PRIVATE'));
+});
+
 test('activity skips quiet status calls, never stores arguments, redacts and rotates the failure log',async t=>{
  const root=await temporary(t),directory=path.join(root,'logs');
  const redact=createRedactor({home:root,platform:process.platform});

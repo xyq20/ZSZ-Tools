@@ -144,23 +144,40 @@ def matches_request(response, path):
     )
 
 
-def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True):
-    list_status = None
+def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True, on_page=None):
+    list_status_by_host = {}
+    last_report = None
+    login_reuse = "profile"
 
     def on_response(response):
-        nonlocal list_status
         if matches_request(response, LIST_REQUEST):
-            list_status = response.status
+            list_status_by_host[urlsplit(response.url).hostname] = response.status
+
+    def report(parts, stage):
+        nonlocal last_report
+        if on_page is None:
+            return
+        host = parts.hostname or ""
+        details = {
+            "host": host if re.fullmatch(r"(?:[a-z0-9-]{1,63}\.)?superboss\.cc", host) else None,
+            "stage": stage,
+            "listStatus": list_status_by_host.get(host),
+            "loginReuse": login_reuse,
+        }
+        if details != last_report:
+            last_report = details
+            on_page(details)
 
     panel = page.locator("#pane-1:visible")
     heading = panel.locator(".el-table__header th").filter(has_text=re.compile(r"^\s*规则名称\s*$"))
     login = page.locator("#login-btn")
-    tried_cookies = False
+    tried_cookie_hosts = set()
     tried_saved_login = False
     announced_login = False
     deadline = time.monotonic() + 180
     page.on("response", on_response)
     try:
+        report(urlsplit(page.url), "opening")
         if is_rules_page(page.url):
             page.reload(wait_until="domcontentloaded", timeout=30_000)
         else:
@@ -168,22 +185,52 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
         while time.monotonic() < deadline:
             parts = urlsplit(page.url)
             if parts.scheme == "https" and parts.hostname in ERP_HOSTS:
-                if parts.fragment.startswith("/stock/new_rule/") and heading.is_visible() and list_status is not None:
-                    if not 200 <= list_status < 300:
-                        raise RuntimeError(f"快麦规则列表读取失败（HTTP {list_status}）。")
-                    return panel
-                if parts.path == "/login.html" and not allow_login:
-                    raise RuntimeError("快麦会话已失效。请重新读取规则并确认当前账号。")
-                if parts.path == "/login.html" and login.is_visible():
-                    if saved_cookies and not tried_cookies:
-                        tried_cookies = True
-                        try:
-                            page.context.add_cookies(saved_cookies)
-                        except Error:
-                            announce("工具箱登录记录无法复用，请在 Chrome 中完成登录。")
+                if parts.fragment.startswith("/stock/new_rule/"):
+                    list_status = list_status_by_host.get(parts.hostname)
+                    if heading.is_visible():
+                        if list_status is None:
+                            report(parts, "waiting_list")
+                        elif 200 <= list_status < 300:
+                            if login_reuse == "restoring":
+                                login_reuse = "restored"
+                            elif login_reuse == "required":
+                                login_reuse = "login_completed"
+                            report(parts, "ready")
+                            return panel
                         else:
-                            page.goto(RULES_URL, wait_until="domcontentloaded", timeout=30_000)
-                            continue
+                            report(parts, "rules_page")
+                            raise RuntimeError(f"快麦规则列表读取失败（HTTP {list_status}）。")
+                    else:
+                        report(parts, "rules_loading")
+                elif parts.path == "/login.html":
+                    report(parts, "login")
+                else:
+                    report(parts, "erp_other")
+                if parts.path == "/login.html" and login.is_visible():
+                    host = parts.hostname
+                    if saved_cookies and host not in tried_cookie_hosts:
+                        tried_cookie_hosts.add(host)
+                        try:
+                            origin = f"https://{host}"
+                            current = {(c["name"], c["domain"], c["path"]) for c in page.context.cookies()}
+                            missing = [c for c in saved_cookies if (
+                                c["domain"] == host or
+                                (c["domain"].startswith(".") and host.endswith(c["domain"]))
+                            ) and (c["name"], c["domain"], c["path"]) not in current]
+                            if missing:
+                                page.context.add_cookies(missing)
+                        except Error:
+                            login_reuse = "required"
+                        else:
+                            if missing:
+                                login_reuse = "restoring"
+                                report(parts, "login")
+                                page.goto(origin + RULES_ROUTE, wait_until="domcontentloaded", timeout=30_000)
+                                continue
+                    login_reuse = "required"
+                    report(parts, "login")
+                    if not allow_login:
+                        raise RuntimeError("快麦需要重新登录。请点击‘读取规则’，在专用 Chrome 登录后核对当前账号。")
                     if not tried_saved_login:
                         fields = page.locator("#login-company,#login-account,#login-password")
                         if fields.evaluate_all("fields => fields.length === 3 && fields.every(e => e.value.trim())"):
@@ -198,7 +245,19 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
                         announced_login = True
                 elif parts.path == "/index.html" and not parts.fragment.startswith("/stock/new_rule/"):
                     page.goto(f"https://{parts.hostname}{RULES_ROUTE}", wait_until="domcontentloaded")
+            else:
+                report(parts, "outside")
             page.wait_for_timeout(500)
+    except Error as error:
+        if last_report and last_report["stage"] == "opening":
+            report(urlsplit(page.url), "opening")
+        if page.is_closed():
+            raise RuntimeError("快麦专用 Chrome 或规则页面已关闭，请重新读取规则。") from None
+        network = re.search(r"\bnet::ERR_[A-Z0-9_]+\b", str(error))
+        detail = f"（{network.group()}）" if network else ""
+        if isinstance(error, TimeoutError):
+            raise RuntimeError("快麦页面导航超时，请检查网络后重新读取规则。") from None
+        raise RuntimeError(f"快麦页面无法打开{detail}，请重新读取规则。") from None
     finally:
         page.remove_listener("response", on_response)
     raise RuntimeError("等待登录或上传规则页面加载超时。请确认当前账号有库存上传规则权限。")

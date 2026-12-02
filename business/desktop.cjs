@@ -6,7 +6,7 @@ const {createMonthlyTool}=require('./monthly.cjs');
 const {requestInErpPage,validatePayload}=require('./erp-page.cjs');
 const {restoreWindow,bindLoginWindow}=require('./windows.cjs');
 const {AsyncLocalStorage}=require('node:async_hooks');
-const {toolOf,createRedactor,createActivity,createDiagnostics,registerReadOnly}=require('./diagnostics.cjs');
+const {toolOf,createRedactor,createActivity,createDiagnostics,registerReadOnly,erpPageEvidence}=require('./diagnostics.cjs');
 function setupBusiness(win,app){
  let selected=null,priceResult=null,reportResult=null,busy=false,updateLocked=false;const loginWindows=new Map();
  const origins={price:'https://vipscm.superboss.cc',report:'https://viperp.superboss.cc',monthly:'https://erpa.superboss.cc'};
@@ -54,6 +54,7 @@ function setupBusiness(win,app){
     const data=await requestContext.run(task,()=>fn(...args));
     const incompleteStockBatch=tool==='erp-stock-rules'&&data?.complete===false&&!data.cancelled;
     activity.record({action,tool,ok:!incompleteStockBatch,ms:Date.now()-started,
+     erpPage:task.erpPage,
      ...(incompleteStockBatch&&{step:task.step,error:data.error||'库存规则批次未完成。'})});
     return {ok:true,data};
    }catch(error){
@@ -104,8 +105,19 @@ function setupBusiness(win,app){
   handle('business-return-rate-'+action,(...args)=>exclusive(()=>returnRate[method](...args)));
  const erpStockRules=require('./erp-stock-rules.cjs').createErpStockRulesTool({
   app,win,dialog,shell:require('electron').shell,
-  getCookies:async url=>{await ensureLoginReady();return sessions.monthly.cookies.get({url});},
+  getCookies:async()=>{
+   // On macOS use the live partition without initiating a Keychain restore.
+   if(process.platform!=='darwin')await ensureLoginReady();
+   return sessions.monthly.cookies.get({});
+  },
   progress:(message,batch)=>progress('erp-stock-rules',message,batch),
+  onPage:erpPage=>{
+   const task=requestContext.getStore();
+   const page=erpPageEvidence(erpPage);
+   if(!page||task?.tool!=='erp-stock-rules')return;
+   task.erpPage=page;
+   if(running?.tool===task.tool&&running.action===task.action)running.erpPage=page;
+  },
   notifySchedule:schedule=>progress('erp-stock-rules',schedule.message||'',{schedule})
  });
  for(const [action,method] of [['list','list'],['preview','preview'],['upload','upload'],['reveal','reveal'],
@@ -118,8 +130,14 @@ function setupBusiness(win,app){
  const stockScheduleContext={tool:'erp-stock-rules',action:'erp-stock-rules-scheduled'};
  const stockScheduleTimer=setInterval(()=>{
   if(busy||updateLocked||!erpStockRules.scheduleDue())return;
-  void exclusive(erpStockRules.runScheduled,stockScheduleContext).catch(error=>{
-   activity.record({...stockScheduleContext,ok:false,error:error.message});
+  const task={...stockScheduleContext};
+  const started=Date.now();
+  void requestContext.run(task,()=>exclusive(erpStockRules.runScheduled)).then(status=>{
+   if(!status)return;
+   const ok=status.state!=='review';
+   activity.record({...task,ok,ms:Date.now()-started,error:ok?undefined:status.message});
+  }).catch(error=>{
+   activity.record({...task,ok:false,ms:Date.now()-started,error:error.message});
    progress('erp-stock-rules','定时记录无法保存，上传已停止。');
   });
  },1000);
@@ -143,7 +161,7 @@ function setupBusiness(win,app){
  for(const [action,method] of [['login','login'],['choose','choose'],['scan','scan'],['plan','plan'],['publish','publish'],['history','history'],['resolve','resolvePending'],['archive','openArchive']])handle('business-taobao-soutu-'+action,(...args)=>exclusive(()=>soutu[method](...args)));
  const sycm=require('./sycm.cjs').createSycmTool({app,win,dialog,shell:require('electron').shell,progress:message=>progress('sycm',message)});
  for(const method of ['choose','login','start','resume','results'])handle('business-sycm-'+method,(...args)=>exclusive(()=>sycm[method](...args)));
- const diagnostics=createDiagnostics({app,safeStorage,sessions,passiveCredentials:process.platform==='darwin',ensureLoginReady,reminders,getRunning:()=>running,activity,redact});
+ const diagnostics=createDiagnostics({app,safeStorage,sessions,passiveCredentials:process.platform==='darwin',ensureLoginReady,reminders,getRunning:()=>running,stockSchedule:erpStockRules.scheduleStatus,activity,redact});
  registerReadOnly({ipcMain,win,redact},'business-ops-snapshot',diagnostics.snapshot);
  registerReadOnly({ipcMain,win,redact},'business-task-state',()=>running);
  win.on('close',e=>{if(busy){e.preventDefault();dialog.showMessageBox(win,{message:'任务正在执行，请完成后再关闭工具箱。'});}});

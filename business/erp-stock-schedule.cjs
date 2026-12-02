@@ -8,6 +8,8 @@ const UNITS = {
 };
 const STATES = ['pending', 'running', 'stopping', 'review', 'cancelled'];
 const DUE_TOLERANCE = 5000;
+const validTime = value => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime());
+const validRound = value => Number.isSafeInteger(value?.number) && value.number >= 1 && validTime(value.startedAt);
 
 function parseInterval(value, unit) {
   if ((typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) ||
@@ -25,7 +27,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
   try {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (saved.version !== 1 || !STATES.includes(saved.state) ||
-        !Number.isSafeInteger(saved.nextAt) || !Number.isFinite(new Date(saved.nextAt).getTime()) ||
+        !validTime(saved.nextAt) ||
         (saved.results !== undefined && !Array.isArray(saved.results)) ||
         typeof saved.fingerprint !== 'string' || typeof saved.session !== 'string' ||
         !Array.isArray(saved.rules) || !saved.rules.length ||
@@ -36,6 +38,8 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
     }
     const interval = parseInterval(saved.count, saved.unit);
     if (interval.intervalMs !== saved.intervalMs) throw Error('Invalid interval');
+    if (!validRound(saved.round)) delete saved.round;
+    if (!validRound(saved.resultRound) || !validTime(saved.resultRound.finishedAt)) delete saved.resultRound;
     plan = ['running','stopping'].includes(saved.state)
       ? {...saved, state: 'review', message: '上次定时执行中断，结果待核实。请先到快麦核对。'}
       : saved;
@@ -45,8 +49,8 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
 
   function status() {
     if (!plan) return null;
-    const {state, nextAt, count, unit, rules, message, results} = plan;
-    return {state, nextAt, count, unit, rules, message, results};
+    const {state, nextAt, count, unit, rules, message, results, round, resultRound} = plan;
+    return {state, nextAt, count, unit, rules, message, results, round, resultRound};
   }
 
   function save(next) {
@@ -74,8 +78,15 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
       save({...plan, nextAt:nextRun(plan.intervalMs, plan.nextAt), message:'已跳过错过的轮次，按原间隔继续。'});
       return;
     }
-    const active = {...plan, state:'running', message:'正在核对快麦会话和规则清单。'};
-    save(active);
+    const round = {number:(plan.round?.number ?? 0) + 1, startedAt:instant};
+    const active = {...plan, round, state:'running', message:'正在核对快麦会话和规则清单。'};
+    try {
+      save(active);
+    } catch (error) {
+      plan = {...active, state:'review', message:'定时记录无法保存，本轮未执行。'};
+      notify(status());
+      throw error;
+    }
     let final;
     try {
       const result = await execute({
@@ -87,7 +98,8 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
       const stopping = plan.state === 'stopping';
       const shouldContinue = complete && !stopping;
       const finished = complete || (stopping && result.cancelled);
-      final = {...active, results: result.rows, state: shouldContinue ? 'pending' : finished ? 'cancelled' : 'review',
+      final = {...active, results: result.rows, resultRound:{...round,finishedAt:now()},
+        state: shouldContinue ? 'pending' : finished ? 'cancelled' : 'review',
         nextAt:shouldContinue ? nextRun(active.intervalMs, active.nextAt) : active.nextAt,
         message: shouldContinue ? `上一轮快麦已受理 ${accepted} 条规则。` :
           `循环已停止。本轮快麦已受理 ${accepted} 条规则。${result.error || ''}`};
@@ -100,6 +112,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
       plan = {...final, state:'review', message:final.message + ' 结果保存失败，请核对后再安排下一批。'};
       notify(status());
     }
+    return status();
   }
 
   return {

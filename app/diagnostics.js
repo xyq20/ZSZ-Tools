@@ -39,10 +39,11 @@ function setupDiagnostics({tools,request,toast}) {
     'return-rate-start','taobao-prepare','taobao-publish','taobao-soutu-scan','taobao-soutu-plan','taobao-soutu-publish',
     'taobao-soutu-resolve','taobao-stock-start','taobao-stock-resume','taobao-reminders-run-now',
     'taobao-reminders-scheduled','taobao-reminders-preview','sycm-start','sycm-resume',
+    'erp-stock-rules-list','erp-stock-rules-preview','erp-stock-rules-upload','erp-stock-rules-scheduled',
   ]);
 
   function actionName(action) {
-    const special = {choose:'选择 Excel',login:'登录','taobao-reminders-scheduled':'定时巡检'};
+    const special = {choose:'选择 Excel',login:'登录','taobao-reminders-scheduled':'定时巡检','erp-stock-rules-scheduled':'定时上传'};
     const control = find(action);
     return special[action] || (control?.tagName === 'BUTTON' ? control.textContent.trim() : '操作');
   }
@@ -243,6 +244,15 @@ function setupDiagnostics({tools,request,toast}) {
     const clock = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
       day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
     const format = value => clock.format(new Date(value));
+    function stockPage(page) {
+      if (!page) return '';
+      const stage = {opening:'正在打开页面',login:'登录页',erp_other:'快麦其他页面',rules_loading:'规则页加载中',
+        waiting_list:'规则页等待接口',rules_page:'规则页',ready:'规则页已加载',outside:'未进入支持的快麦页面'}[page.stage];
+      const login = {profile:page.stage==='ready'?'已沿用 Chrome 登录':'正在检查 Chrome 登录',
+        restoring:'正在尝试工具箱登录记录',restored:'工具箱登录记录已复用',required:'快麦要求登录',login_completed:'已在登录页完成登录'}[page.loginReuse];
+      return [page.host && '快麦域名 '+page.host, stage && '页面阶段 '+stage,
+        '规则列表接口 '+(page.listStatus==null?'未收到响应':'HTTP '+page.listStatus), login].filter(Boolean).join(' · ');
+    }
     const errors = [...(snapshot.errors||[]), ...(snapshot.activity||[]).filter(row=>!row.ok)]
       .sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
     const unique = new Map();
@@ -255,11 +265,23 @@ function setupDiagnostics({tools,request,toast}) {
     const lines = ['钊叔工具箱诊断摘要（北京时间）','采集 '+format(snapshot.generatedAt),
       ...(Number.isFinite(started)?['本次启动 '+format(started)]:[]),
       ...machineFacts().map(([label,value])=>label+' · '+value)];
+    const currentPage = stockPage(snapshot.running?.erpPage);
+    if (currentPage) lines.push('','库存规则正在执行',currentPage);
+    const stock = snapshot.stockSchedule;
+    if (stock) {
+      const label = {pending:'等待下一轮',running:'执行中',stopping:'即将停止',review:'待核对',cancelled:'已停止',invalid:'记录异常'};
+      lines.push('','库存规则循环','状态 '+(label[stock.state]||'待确认'));
+      if (stock.current) lines.push(`最近执行 第 ${stock.current.number} 轮 · 开始 ${format(stock.current.startedAt)}`);
+      if (stock.counts) lines.push([
+        stock.result ? `受理结果 第 ${stock.result.number} 轮 · 记录 ${format(stock.result.finishedAt)}` : '受理结果 旧记录未保存轮次和时间',
+        `快麦已受理 ${stock.counts.accepted}/${stock.counts.total} 条`,
+      ].join(' · '));
+    }
     function failure(row) {
       const label = [toolName(row.tool),actionName(row.action),'('+row.action+')'].join(' · ');
       return [format(row.at)+' '+label, row.id && '任务编号 '+row.id,
         Number.isFinite(row.ms) && '开始 '+format(Date.parse(row.at)-row.ms)+'，耗时 '+row.ms+' ms',
-        row.step && '最后进度 '+row.step, row.code && '错误码 '+row.code, row.message||row.error]
+        row.step && '最后进度 '+row.step, stockPage(row.erpPage), row.code && '错误码 '+row.code, row.message||row.error]
         .filter(Boolean).join('\n');
     }
     for (const [title,rows] of [
@@ -284,8 +306,10 @@ function setupDiagnostics({tools,request,toast}) {
     if(logs.install)lines.push('','最近安装记录'+(logs.installTarget?' · 目标 v'+logs.installTarget:''),localize(logs.install));
     if(logs.startup)lines.push('','启动日志',localize(logs.startup));
     const successes=(snapshot.activity||[]).filter(row=>row.ok).slice(0,6);
-    if(successes.length)lines.push('','本次最近成功操作',...successes.map(row=>
-      [format(row.at),toolName(row.tool),actionName(row.action),row.action,Number.isFinite(row.ms)?row.ms+' ms':''].filter(Boolean).join(' · ')));
+    if(successes.length)lines.push('','本次最近成功操作',...successes.map(row=>[
+      [format(row.at),toolName(row.tool),actionName(row.action),row.action,Number.isFinite(row.ms)?row.ms+' ms':''].filter(Boolean).join(' · '),
+      stockPage(row.erpPage),
+    ].filter(Boolean).join('\n')));
     lines.push('','登录与配置',...snapshot.logins.map(entry=>[entry.label,loginStates[entry.state]||'待确认',entry.note].filter(Boolean).join(' · ')),
       ...issues().map(entry=>[entry.name,entry.status,entry.detail].filter(Boolean).join(' · ')));
     if(snapshot.incomplete||snapshotFailed)lines.push('部分项目读取失败或超时，请核对采集时间');

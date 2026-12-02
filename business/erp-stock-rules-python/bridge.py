@@ -24,6 +24,10 @@ def report_row(message, row):
     send("progress", {"message": message, "row": row})
 
 
+def report_page(details):
+    send("progress", {"erpPage": details})
+
+
 def execute(job):
     action = job["action"]
     if action not in {"list", "preview", "upload"}:
@@ -31,7 +35,8 @@ def execute(job):
     if action != "list" and not job.get("session", "").startswith(ACCOUNT_FINGERPRINT_PREFIX):
         raise RuntimeError("旧版账号核对记录已过期。请重新读取规则，再确认要执行的操作。")
     with open_browser(Path(job["profile"]), announce) as page:
-        panel = reach_rules_page(page, announce, job.get("cookies", ()), allow_login=action == "list")
+        panel = reach_rules_page(page, announce, job.get("cookies", ()), allow_login=action == "list",
+                                 on_page=report_page)
         session = session_fingerprint(page)
         rules, columns, last_page = collect_rules(panel)
         if session != session_fingerprint(page):

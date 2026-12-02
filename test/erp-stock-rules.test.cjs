@@ -5,6 +5,26 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const {createErpStockRulesTool} = require('../business/erp-stock-rules.cjs');
 
+test('existing Chrome profiles can still fall back to scoped toolbox ERP cookies', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-stock-cookies-'));
+  t.after(() => fs.rm(root, {force:true,recursive:true}));
+  const support = process.platform === 'win32'
+    ? (process.env.LOCALAPPDATA || path.join(root, 'AppData', 'Local')) : path.join(root, 'Library', 'Application Support');
+  if (!support.startsWith(root + path.sep)) return t.skip('fixture requires temporary profile root');
+  const profile = path.join(support, 'ERP Excel Sync', 'ChromeProfile');
+  await fs.mkdir(profile, {recursive:true});
+  const cookies = ['erpa.superboss.cc','erpb.superboss.cc','.superboss.cc','.erpb.superboss.cc','vipscm.superboss.cc','.outside.example']
+    .map(domain => ({name:'fixture',value:'fixture',domain,secure:true,httpOnly:true,sameSite:'lax'}));
+  const tool = createErpStockRulesTool({app:{getPath:()=>root}, getCookies:async()=>cookies, progress:()=>{},
+    runner:async(_paths,job)=>{
+      assert.equal(job.profile,profile);
+      assert.deepEqual(job.cookies.map(cookie=>cookie.domain),cookies.slice(0,4).map(cookie=>cookie.domain));
+      assert.equal(job.cookies[1].sameSite,'Lax');
+      return {rules:[]};
+    }});
+  assert.deepEqual(await tool.list(),[]);
+});
+
 test('inventory upload only accepts an explicit, validated selection from the active list', async () => {
   const root = path.join(os.tmpdir(), 'erp-stock-rules-fixture');
   const jobs = [];

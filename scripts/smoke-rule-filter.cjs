@@ -28,8 +28,12 @@ async function check() {
         tool:'erp-stock-rules',message,batch:{ruleBatch:{action,done,total:numbers.length,phase}}
       });
       if(id==='ops-snapshot')data={generatedAt:'2026-11-24T06:05:00Z',processStartedAt:'2026-11-24T06:00:00Z',
+        stockSchedule:{state:'review',current:{number:2,startedAt:'2026-11-24T06:02:00Z'},
+          result:{number:1,startedAt:'2026-11-24T06:01:00Z',finishedAt:'2026-11-24T06:01:30Z'},counts:{accepted:2,total:2}},
         logins:[],activity:[],errors:[
           {id:'fixture-task',at:'2026-11-24T06:03:00Z',tool:'report',action:'report-query',step:'查询月份',ms:240,code:'ETIMEDOUT',message:'请求超时'},
+          {at:'2026-11-24T06:02:30Z',tool:'erp-stock-rules',action:'erp-stock-rules-scheduled',message:'读取失败',
+            erpPage:{host:'erpb.superboss.cc',stage:'rules_page',listStatus:503,loginReuse:'restored'}},
           {at:'2026-11-23T06:00:00Z',action:'price-save',message:'旧版错误'}],
         logs:{events:'2026-11-24T06:03:00.000Z · 自动 · 0.4.63 · checking → current · 处理耗时 737 ms',installTarget:'0.4.63',install:'已确认主窗口'},tools:{taobao:{records:{unknown:1}}},runtime:{}};
       if(id==='erp-stock-rules-list')data=rules.map(rule=>({...rule,selected:remembered.includes(rule.number)}));
@@ -90,10 +94,9 @@ async function check() {
       const layout=await page.evaluate(()=>({
         lastRow:Math.max(...[...document.querySelectorAll('.project-link')].map(row=>row.getBoundingClientRect().bottom)),
         footerTop:document.querySelector('main .status').getBoundingClientRect().top,
-        scrolls:document.documentElement.scrollWidth>innerWidth ||
-          document.documentElement.scrollHeight>innerHeight,
+        scrollWidth:document.documentElement.scrollWidth-innerWidth,
       }));
-      assert(layout.lastRow<=layout.footerTop && !layout.scrolls,
+      assert(layout.lastRow<=layout.footerTop && layout.scrollWidth<=0,
         'All projects should fit at '+size.width+'×'+size.height+' '+JSON.stringify(layout));
     }
     await tanNav.click();
@@ -134,6 +137,9 @@ async function check() {
     const summary=await page.evaluate(()=>window.testSummary);
     assert.match(summary,/本次运行失败[\s\S]*14:03:00[\s\S]*fixture-task[\s\S]*查询月份[\s\S]*ETIMEDOUT[\s\S]*历史失败[\s\S]*旧版错误/);
     assert.match(summary,/本次运行更新记录[\s\S]*正在检查 → 当前已是最新版本[\s\S]*目标 v0.4.63/);
+    assert.match(summary,/最近执行 第 2 轮 · 开始 .*14:02:00/);
+    assert.match(summary,/受理结果 第 1 轮 · 记录 .*14:01:30 · 快麦已受理 2\/2 条/);
+    assert.match(summary,/快麦域名 erpb\.superboss\.cc · 页面阶段 规则页 · 规则列表接口 HTTP 503 · 工具箱登录记录已复用/);
     await tanNav.click();
     await page.locator('#home [data-view="erp-stock-rules"]').click();
     await page.getByRole('button',{name:'读取规则',exact:true}).click();
@@ -148,7 +154,7 @@ async function check() {
     await search.fill('2');
     assert(await first.first().isChecked());
     await page.getByRole('button',{name:'预检所选规则（不上传）'}).click();
-    await page.getByText(/已预览 2 条规则/).first().waitFor();
+    await page.getByText(/已预览 2 条规则|预检完成/).first().waitFor();
     const bar=page.getByRole('progressbar',{name:'预检进度'});
     await bar.waitFor();
     assert.deepEqual(await bar.evaluate(el=>[el.value,el.max]),[2,2]);

@@ -100,6 +100,19 @@ function iso(value) {
 const isoText = value => iso(value) ?? (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.]+/.test(value) ? value.slice(0, 40) : null);
 const mtimeOf = info => info ? iso(info.mtimeMs ?? info.mtime) : null;
 const numberOrNull = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
+const ERP_PAGE_STAGES = new Set(['opening', 'login', 'erp_other', 'rules_loading', 'waiting_list', 'rules_page', 'ready', 'outside']);
+const ERP_LOGIN_STATES = new Set(['profile', 'restoring', 'restored', 'required', 'login_completed']);
+function erpPageEvidence(value) {
+  if (!ERP_PAGE_STAGES.has(value?.stage)) return null;
+  const {host, stage, listStatus, loginReuse} = value;
+  return {
+    host: typeof host === 'string' && /^(?:[a-z0-9-]{1,63}\.)?superboss\.cc$/.test(host) ? host : null,
+    stage,
+    listStatus: Number.isInteger(listStatus) && listStatus >= 100 && listStatus <= 599 ? listStatus : null,
+    ...(ERP_LOGIN_STATES.has(loginReuse) && {loginReuse}),
+  };
+}
+
 const baseName = value => String(value ?? '').split(/[\\/]/).pop();
 const compareVersions = (a, b) => {
   const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
@@ -176,12 +189,14 @@ function createActivity({directory, redact = createRedactor(), persist = true, l
   }
 
   // Never receives IPC arguments: callers pass only names, outcome and timing.
-  function record({action, tool, ok, ms, error, step, code} = {}) {
+  function record({action, tool, ok, ms, error, step, code, erpPage} = {}) {
     try {
       const name = String(action ?? '').slice(0, 80);
       if (ok && QUIET_SUCCESS.has(name)) return;
       const entry = {at: new Date().toISOString(), action: name, tool: String(tool ?? '').slice(0, 40), ok: Boolean(ok),
         ms: typeof ms === 'number' && Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : null};
+      const page = entry.tool === 'erp-stock-rules' && erpPageEvidence(erpPage);
+      if (page) entry.erpPage = page;
       if (!entry.ok) {
         entry.id = require('node:crypto').randomUUID();
         entry.error = clean(error == null ? '' : String(error), 300);
@@ -209,7 +224,10 @@ function createActivity({directory, redact = createRedactor(), persist = true, l
         const value = JSON.parse(line);
         const at = isObject(value) ? iso(value.at) : null;
         if (!at) continue;
-        result.push({at, action: String(value.action ?? '').slice(0, 80), tool: String(value.tool ?? '').slice(0, 40),
+        const tool = String(value.tool ?? '').slice(0, 40);
+        const page = tool === 'erp-stock-rules' && erpPageEvidence(value.erpPage);
+        result.push({at, action: String(value.action ?? '').slice(0, 80), tool,
+          ...(page && {erpPage:page}),
           id: clean(value.id,64), step:clean(value.step,180), code:clean(value.code,64),
           ms: Number.isFinite(value.ms) ? value.ms : null, message: clean(String(value.message ?? ''), 300)});
       } catch {}
@@ -247,7 +265,7 @@ function registerReadOnly({ipcMain, win, redact = createRedactor()}, name, fn) {
 }
 
 // ---------------------------------------------------------------- diagnostics
-function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials = false, loginReady, ensureLoginReady = () => loginReady, reminders, getRunning = () => null, activity,
+function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials = false, loginReady, ensureLoginReady = () => loginReady, reminders, getRunning = () => null, stockSchedule = () => null, activity,
   redact, fs = require('node:fs/promises'), os = require('node:os'), proc = process,
   runtimePaths, browserPath, componentsRoot, timeoutMs = 1500, loginWaitMs = 800, stateMaxBytes = STATE_MAX_BYTES} = {}) {
   const clean = typeof redact === 'function' ? redact : createRedactor({home: attempt(() => app.getPath('home'))});
@@ -662,7 +680,20 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
   function runningNow() {
     const value = attempt(() => getRunning());
     if (!isObject(value)) return null;
-    return {action: String(value.action ?? ''), tool: String(value.tool ?? ''), since: numberOrNull(value.since)};
+    const tool = String(value.tool ?? '');
+    const page = tool === 'erp-stock-rules' && erpPageEvidence(value.erpPage);
+    return {action: String(value.action ?? ''), tool, since: numberOrNull(value.since), ...(page && {erpPage:page})};
+  }
+
+  function stockScheduleEvidence() {
+    const record = attempt(stockSchedule);
+    if (!record) return null;
+    const {state, round, resultRound, results} = record;
+    const current = round ? {number:round.number, startedAt:iso(round.startedAt)} : null;
+    const result = resultRound ? {number:resultRound.number, startedAt:iso(resultRound.startedAt),
+      finishedAt:iso(resultRound.finishedAt)} : null;
+    const counts = Array.isArray(results) ? {accepted:results.filter(row=>row?.status==='快麦已受理').length, total:results.length} : null;
+    return {state, current, result, counts};
   }
 
   async function collect(full) {
@@ -704,6 +735,7 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
           encryption: null, components: [], diskFreeGB: null, error})),
         update: pick('update', error => ({pending: null, failures: [], error})),
         logins: logins(tools, facts),
+        stockSchedule: stockScheduleEvidence(),
         activity: attempt(() => activity && typeof activity.recent === 'function' ? activity.recent() : [], []),
         errors: pick('errors', () => []),
         logs: {...pick('logs', error => ({startup: null, install: null, error})), events},
@@ -727,4 +759,4 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
   };
 }
 
-module.exports = {toolOf, createRedactor, createActivity, createDiagnostics, registerReadOnly};
+module.exports = {toolOf, createRedactor, createActivity, createDiagnostics, registerReadOnly, erpPageEvidence};

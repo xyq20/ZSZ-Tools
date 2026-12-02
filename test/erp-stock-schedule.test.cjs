@@ -133,6 +133,35 @@ test('an incomplete or uncertain batch stops future uploads', async t => {
   assert.equal(uploads, 1);
 });
 
+test('a failed later round keeps the time and ownership of the previous accepted results', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'erp-stock-result-round-'));
+  t.after(() => rm(root, {force:true, recursive:true}));
+  let clock = start;
+  let attempted = 0;
+  const options = {file:path.join(root,'schedule.json'), now:() => clock, notify:() => {},
+    execute: () => {
+      if (++attempted === 2) throw Error('读取规则超时');
+      clock += 200;
+      return {complete:true, rows:[{number:2,status:'快麦已受理'}]};
+    }};
+  const schedule = createErpStockSchedule(options);
+  schedule.schedule(10,'seconds',rules,'catalog','session');
+  clock = start + 10_000;
+  const first = await schedule.runDue();
+  assert.deepEqual(first.resultRound,{number:1,startedAt:start+10_000,finishedAt:start+10_200});
+  clock = start + 20_000;
+  const second = await schedule.runDue();
+  assert.equal(second.state,'review');
+  assert.deepEqual(second.round,{number:2,startedAt:start+20_000});
+  assert.deepEqual(second.resultRound,first.resultRound);
+  assert.deepEqual(second.results,first.results);
+  const reopened = createErpStockSchedule(options);
+  assert.deepEqual(reopened.status(),second);
+  clock = start + 40_000;
+  assert.equal(await reopened.runDue(),undefined);
+  assert.equal(attempted,2);
+});
+
 test('stop during an upload preserves the current result and prevents the next round', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'erp-stock-stop-'));
   t.after(() => rm(root, {force:true, recursive:true}));
