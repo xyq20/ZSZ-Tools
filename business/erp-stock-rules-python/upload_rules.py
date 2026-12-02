@@ -21,7 +21,7 @@ from playwright.sync_api import Error, TimeoutError, expect, sync_playwright
 
 
 ROOT = Path(__file__).resolve().parent
-ERP_HOSTS = {"erpa.superboss.cc", "erp.superboss.cc", "viperp.superboss.cc"}
+ERP_HOSTS = {"erpa.superboss.cc", "erpb.superboss.cc", "erp.superboss.cc", "viperp.superboss.cc"}
 RULES_ROUTE = "/index.html#/stock/new_rule/"
 RULES_URL = "https://erpa.superboss.cc" + RULES_ROUTE
 LIST_REQUEST = "/stock/upload/newRule/ruleList"
