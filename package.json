@@ -1,6 +1,6 @@
 {
   "name": "team-toolkit",
-  "version": "0.4.40",
+  "version": "0.4.83",
   "private": true,
   "main": "bootstrap.cjs",
   "scripts": {
@@ -26,7 +26,8 @@
   "build": {
     "appId": "local.team.toolkit",
     "productName": "钊叔工具箱",
-    "afterPack": "scripts/pack-app-resources.cjs",
+    "artifactBuildCompleted": "scripts/artifact-built.cjs",
+    "afterPack": "scripts/pack-taobao-reminder-defaults.cjs",
     "electronLanguages": [
       "zh-CN",
       "zh_CN"
@@ -45,9 +46,12 @@
       "!business/sycm-python/**/*",
       "!business/taobao-stock/**/*",
       "!business/hot_update.py",
-      "!business/return-rate-python/**/*"
+      "!business/return-rate-python/**/*",
+      "!business/erp-stock-rules-python/**/*"
     ],
     "mac": {
+      "identity": "-",
+      "notarize": false,
       "extendInfo": {
         "CFBundleDevelopmentRegion": "zh_CN",
         "CFBundleLocalizations": [
@@ -138,7 +142,16 @@
         "filter": [
           "bridge.py",
           "return_report.py",
-          "report-query.json"
+          "report-query.json",
+          "excluded-codes.json"
+        ]
+      },
+      {
+        "from": "business/erp-stock-rules-python",
+        "to": "erp-stock-rules-python",
+        "filter": [
+          "bridge.py",
+          "upload_rules.py"
         ]
       }
     ],

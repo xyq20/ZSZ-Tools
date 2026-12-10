@@ -5,16 +5,34 @@ const {centerWorkbook}=require('./workbook-style.cjs');
 const {createMonthlyTool}=require('./monthly.cjs');
 const {requestInErpPage,validatePayload}=require('./erp-page.cjs');
 const {restoreWindow,bindLoginWindow}=require('./windows.cjs');
+const {AsyncLocalStorage}=require('node:async_hooks');
+const {toolOf,createRedactor,createActivity,createDiagnostics,registerReadOnly,erpPageEvidence}=require('./diagnostics.cjs');
 function setupBusiness(win,app){
  let selected=null,priceResult=null,reportResult=null,busy=false,updateLocked=false;const loginWindows=new Map();
  const origins={price:'https://vipscm.superboss.cc',report:'https://viperp.superboss.cc',monthly:'https://erpa.superboss.cc'};
- const sessions={price:session.fromPartition('persist:toolkit-scm'),report:session.fromPartition('persist:toolkit-erp')};
- sessions.monthly=sessions.report;
- const progress=(tool,message,batch)=>{if(!win.isDestroyed())win.webContents.send('business-progress',{tool,message,batch});};
- const loginState=createLoginState({directory:path.join(app.getPath('userData'),'login-state'),sessions:{price:sessions.price,report:sessions.report},encryption:safeStorage,onError:message=>{progress('price',message);progress('report',message);progress('monthly',message);}});
- const loginReady=loginState.restore();
+ const erpSessions={
+  get price(){return session.fromPartition('persist:toolkit-scm');},
+  get report(){return session.fromPartition('persist:toolkit-erp');}
+ };
+ const sessions={get monthly(){return erpSessions.report;},get price(){return erpSessions.price;},get report(){return erpSessions.report;}};
+ const progress=(tool,message,batch)=>{const task=requestContext.getStore();if(task?.tool===tool)task.step=redact(message,180);if(!win.isDestroyed())win.webContents.send('business-progress',{tool,message,batch});};
+ const requestContext=new AsyncLocalStorage();
+ const redact=createRedactor({home:app.getPath('home')});
+ const activity=createActivity({directory:path.join(app.getPath('userData'),'logs'),redact});
+ let running=null;
+ function reportRunning(value){
+  running=value;
+  if(!win.isDestroyed())win.webContents.send('business-busy',running);
+ }
+ const loginState=createLoginState({directory:path.join(app.getPath('userData'),'login-state'),sessions:erpSessions,encryption:safeStorage,onError:message=>{progress('price',message);progress('report',message);progress('monthly',message);}});
+ // The overview and updater do not need ERP credentials. Opening them must
+ // not wait for a macOS Keychain prompt before the main window is ready.
+ let loginReady = process.platform === 'darwin' ? null : loginState.restore();
+ function ensureLoginReady() {
+  return loginReady ??= loginState.restore();
+ }
  async function request(tool,route,body){
-  await loginReady;
+  await ensureLoginReady();
   await new Promise(r=>setTimeout(r,tool==='price'?150:tool==='monthly'?1800:0));
   if(tool==='monthly'||tool==='report')return requestInErpPage(await loginWindow(tool,false),route,body);
   const origin=origins[tool];
@@ -24,10 +42,42 @@ function setupBusiness(win,app){
   let payload;try{payload=await response.json();}catch{throw Error('未返回有效数据，请先登录对应快麦账号');}
   return validatePayload(payload);
  }
- function handle(name,fn){ipcMain.handle(name,async(e,...args)=>{if(e.sender!==win.webContents)throw Error('非法调用来源');try{if(updateLocked)throw Error('正在准备重启更新，请稍候');return {ok:true,data:await fn(...args)};}catch(error){return {ok:false,error:error.message};}});}
- async function exclusive(fn){if(busy)throw Error('已有任务正在执行，请等待完成');busy=true;try{return await fn();}finally{busy=false;}}
+ function handle(name,fn){
+  const action=name.slice('business-'.length);
+  ipcMain.handle(name,async(event,...args)=>{
+   if(event.sender!==win.webContents)throw Error('非法调用来源');
+   const tool=action==='login'&&Object.hasOwn(origins,args[0])?args[0]:toolOf(action);
+   const started=Date.now();
+   const task={action,tool};
+   try{
+    if(updateLocked)throw Error('正在准备重启更新，请稍候');
+    const data=await requestContext.run(task,()=>fn(...args));
+    const incompleteStockBatch=tool==='erp-stock-rules'&&data?.complete===false&&!data.cancelled;
+    activity.record({action,tool,ok:!incompleteStockBatch,ms:Date.now()-started,
+     erpPage:task.erpPage,
+     ...(incompleteStockBatch&&{step:task.step,error:data.error||'库存规则批次未完成。'})});
+    return {ok:true,data};
+   }catch(error){
+    activity.record({...task,ok:false,ms:Date.now()-started,code:error.code,error:error.message});
+    return {ok:false,error:error.message};
+   }
+  });
+ }
+ async function exclusive(fn,context=requestContext.getStore()){
+  if(busy)throw Error('已有任务正在执行，请等待完成');
+  busy=true;
+  reportRunning({...context,since:Date.now()});
+  try{return await fn();}
+  finally{busy=false;reportRunning(null);}
+ }
+ async function runReminder(fn){
+  const context={tool:'taobao-reminders',action:'taobao-reminders-scheduled'};
+  const started=Date.now();
+  try{return await requestContext.run(context,()=>exclusive(fn,context));}
+  catch(error){activity.record({...context,ok:false,ms:Date.now()-started,code:error.code,error:error.message});throw error;}
+ }
  async function loginWindow(tool,show=true){
-  await loginReady;
+  await ensureLoginReady();
   if(!origins[tool])throw Error('未知工具');if(loginWindows.has(tool)){const existing=loginWindows.get(tool);if(show)restoreWindow(existing);return existing;}
   const w=new BrowserWindow({title:tool==='price'?'登录快麦通':tool==='monthly'?'总表（双姐）· 登录快麦 ERP':'登录快麦 ERP',width:1100,height:780,show,webPreferences:{backgroundThrottling:false,session:sessions[tool],nodeIntegration:false,contextIsolation:true,sandbox:true}});loginWindows.set(tool,w);bindLoginWindow(w,win);
   // Remote login has no preload or desktop IPC access.
@@ -53,21 +103,68 @@ function setupBusiness(win,app){
  handle('business-return-rate-status', returnRate.status);
  for(const [action,method] of [['import','importConfig'],['start','start'],['reveal','reveal']])
   handle('business-return-rate-'+action,(...args)=>exclusive(()=>returnRate[method](...args)));
+ const erpStockRules=require('./erp-stock-rules.cjs').createErpStockRulesTool({
+  app,win,dialog,shell:require('electron').shell,
+  getCookies:async()=>{
+   // On macOS use the live partition without initiating a Keychain restore.
+   if(process.platform!=='darwin')await ensureLoginReady();
+   return sessions.monthly.cookies.get({});
+  },
+  progress:(message,batch)=>progress('erp-stock-rules',message,batch),
+  onPage:erpPage=>{
+   const task=requestContext.getStore();
+   const page=erpPageEvidence(erpPage);
+   if(!page||task?.tool!=='erp-stock-rules')return;
+   task.erpPage=page;
+   if(running?.tool===task.tool&&running.action===task.action)running.erpPage=page;
+  },
+  notifySchedule:schedule=>progress('erp-stock-rules',schedule.message||'',{schedule})
+ });
+ for(const [action,method] of [['list','list'],['preview','preview'],['upload','upload'],['reveal','reveal'],
+  ['schedule-save','saveSchedule'],['schedule-interval','updateScheduleInterval']])
+  handle('business-erp-stock-rules-'+action,(...args)=>exclusive(()=>erpStockRules[method](...args)));
+ handle('business-erp-stock-rules-schedule-cancel',erpStockRules.cancelSchedule);
+ handle('business-erp-stock-rules-retry-cancel',erpStockRules.cancelRetry);
+ handle('business-erp-stock-rules-selection-save',erpStockRules.saveSelection);
+ registerReadOnly({ipcMain,win,redact},'business-erp-stock-rules-schedule-status',erpStockRules.scheduleStatus);
+ const stockScheduleContext={tool:'erp-stock-rules',action:'erp-stock-rules-scheduled'};
+ const stockScheduleTimer=setInterval(()=>{
+  if(busy||updateLocked||!erpStockRules.scheduleDue())return;
+  const task={...stockScheduleContext};
+  const started=Date.now();
+  void requestContext.run(task,()=>exclusive(erpStockRules.runScheduled)).then(status=>{
+   if(!status)return;
+   const ok=status.state!=='review';
+   activity.record({...task,ok,ms:Date.now()-started,error:ok?undefined:status.message});
+  }).catch(error=>{
+   activity.record({...task,ok:false,ms:Date.now()-started,error:error.message});
+   progress('erp-stock-rules','定时记录无法保存，上传已停止。');
+  });
+ },1000);
+ stockScheduleTimer.unref();
+ win.once('closed',()=>clearInterval(stockScheduleTimer));
  const taobao=require('./taobao.cjs').createTaobaoTool({app,win,dialog,safeStorage,progress:message=>progress('taobao',message)});
  for(const [action,method] of [['taobao-settings','settings'],['taobao-save-key','saveKey'],['taobao-login','login'],['taobao-choose','choose'],['taobao-prepare','prepare'],['taobao-publish','publish'],['taobao-history','history']])handle('business-'+action,(...args)=>exclusive(()=>taobao[method](...args)));
  const reminders=require('./taobao-reminders.cjs').createTaobaoReminders({
-  app,safeStorage,exclusive,blocked:()=>busy||updateLocked,progress:message=>progress('taobao-reminders',message)
+  app,safeStorage,exclusive:runReminder,blocked:()=>busy||updateLocked,progress:message=>progress('taobao-reminders',message)
  });
  handle('business-taobao-reminders-status',reminders.status);
  for(const method of ['save','login','preview'])handle('business-taobao-reminders-'+method,(...args)=>exclusive(()=>reminders[method](...args)));
  handle('business-taobao-reminders-run-now',()=>exclusive(reminders.runNow));
  const stock=require('./taobao-stock.cjs').createTaobaoStockTool({app,win,dialog,shell:require('electron').shell,progress:message=>progress('taobao-stock',message)});
  for(const [action,method] of [['login','login'],['verify-login','verifyLogin'],['choose','choose'],['start','start'],['resume','resume'],['report','openReport']])handle('business-taobao-stock-'+action,(...args)=>exclusive(()=>stock[method](...args)));
- const soutu=require('./taobao-soutu.cjs').createTaobaoSoutuTool({app,win,dialog,shell:require('electron').shell,progress:(message,batch)=>progress('taobao-soutu',message,batch)});
+ const soutu=require('./taobao-soutu.cjs').createTaobaoSoutuTool({
+  app,win,dialog,shell:require('electron').shell,safeStorage,getModelKey:taobao.getModelKey,
+  fetchModel:(url,options)=>session.defaultSession.fetch(url,options),
+  progress:(message,batch)=>progress('taobao-soutu',message,batch)
+ });
  for(const [action,method] of [['login','login'],['choose','choose'],['scan','scan'],['plan','plan'],['publish','publish'],['history','history'],['resolve','resolvePending'],['archive','openArchive']])handle('business-taobao-soutu-'+action,(...args)=>exclusive(()=>soutu[method](...args)));
  const sycm=require('./sycm.cjs').createSycmTool({app,win,dialog,shell:require('electron').shell,progress:message=>progress('sycm',message)});
  for(const method of ['choose','login','start','resume','results'])handle('business-sycm-'+method,(...args)=>exclusive(()=>sycm[method](...args)));
+ const diagnostics=createDiagnostics({app,safeStorage,sessions,passiveCredentials:process.platform==='darwin',ensureLoginReady,reminders,getRunning:()=>running,stockSchedule:erpStockRules.scheduleStatus,activity,redact});
+ registerReadOnly({ipcMain,win,redact},'business-ops-snapshot',diagnostics.snapshot);
+ registerReadOnly({ipcMain,win,redact},'business-task-state',()=>running);
  win.on('close',e=>{if(busy){e.preventDefault();dialog.showMessageBox(win,{message:'任务正在执行，请完成后再关闭工具箱。'});}});
- return {beginUpdate:()=>{if(busy||updateLocked)throw Error('任务正在执行，请完成后再更新');updateLocked=true;},endUpdate:()=>{updateLocked=false;},flushLogin:async({keepSchedule=false}={})=>{if(!keepSchedule)reminders.stop();await loginReady;await loginState.flush();await monthly.cleanup();await taobao.cleanup();await stock.cleanup();await soutu.cleanup();},isBusy:()=>busy};
+ return {beginUpdate:()=>{if(busy||updateLocked)throw Error('任务正在执行，请完成后再更新');updateLocked=true;},endUpdate:()=>{updateLocked=false;},flushLogin:async({keepSchedule=false}={})=>{if(!keepSchedule)reminders.stop();if(loginReady){await loginReady;await loginState.flush();}await monthly.cleanup();await taobao.cleanup();await stock.cleanup();await soutu.cleanup();await activity.flush();},isBusy:()=>busy};
 }
 module.exports={setupBusiness};

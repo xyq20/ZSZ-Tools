@@ -22,12 +22,12 @@ checkpoint(r,state,book,products)
  const project=${JSON.stringify(project)},dir=${JSON.stringify(dir)},file=${JSON.stringify(file)};
  app.setPath('userData',path.join(dir,'profile'));let win;
  app.whenReady().then(async()=>{try{
-  const original=fs.readFileSync(file);dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});ipcMain.handle('app-version',()=> 'test');
+  const original=fs.readFileSync(file);dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});ipcMain.handle('app-version',()=> 'test');ipcMain.handle('main-window-ready',()=>{});ipcMain.handle('update-state',()=>({status:'idle'}));
   win=new BrowserWindow({show:false,width:1280,height:960,webPreferences:{preload:path.join(project,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
   const business=require(path.join(project,'business/desktop.cjs')).setupBusiness(win,app);await win.loadFile(path.join(project,'app/index.html'));
   const evaluate=s=>win.webContents.executeJavaScript(s,true);
   const wait=async s=>{for(let i=0;i<300;i++){if(await evaluate(s))return;await new Promise(r=>setTimeout(r,100));}throw Error('UI timed out: '+await evaluate("document.getElementById('sycm-progress').textContent"));};
-  await evaluate("document.querySelector('aside [data-view=sycm]').click()");
+  await evaluate("document.querySelector('#home [data-view=sycm]').click()");
   assert.equal(await evaluate("document.getElementById('sycm-start').disabled"),true);
   await evaluate("document.getElementById('sycm-choose').click()");await wait("!document.getElementById('sycm-start').disabled");
   await evaluate("document.getElementById('sycm-resume').click()");

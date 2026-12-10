@@ -93,12 +93,9 @@
       "files": {
         "src/browser.mjs": "modules/taobao-soutu/browser.mjs",
         "src/materials.mjs": "modules/taobao-soutu/materials.mjs",
-        "src/image-color.mjs": "modules/taobao-soutu/image-color.mjs",
+        "src/deepseek-match.mjs": "modules/taobao-soutu/deepseek-match.mjs",
         "src/state.mjs": "modules/taobao-soutu/state.mjs",
         "src/workflow.mjs": "modules/taobao-soutu/workflow.mjs",
-        "src/ocr.mjs": "modules/taobao-soutu/ocr.mjs",
-        "src/recognize.m": "modules/taobao-soutu/recognize.m",
-        "src/recognize.ps1": "modules/taobao-soutu/recognize.ps1",
         "config.example.json": "modules/taobao-soutu/defaults.json"
       }
     },
@@ -106,7 +103,15 @@
       "source": "../../../Documents/ChatGPT/退货率（双姐）",
       "files": {
         "return_report.py": "business/return-rate-python/return_report.py",
-        "report-query.json": "business/return-rate-python/report-query.json"
+        "report-query.json": "business/return-rate-python/report-query.json",
+        "excluded-codes.json": "business/return-rate-python/excluded-codes.json"
+      }
+    },
+    "erp-stock-rules": {
+      "source": "../../../Documents/ChatGPT/上传库存规则批量点击（谭）",
+      "files": {
+        "upload_rules.py": "business/erp-stock-rules-python/upload_rules.py",
+        "toolbox_bridge.py": "business/erp-stock-rules-python/bridge.py"
       }
     }
   }

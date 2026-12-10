@@ -10,8 +10,11 @@ const exec=require('node:util').promisify(execFile);
 const {setTimeout:delay}=require('node:timers/promises');
 const {chromium}=require('playwright-core');
 const {verifyFile}=require('../business/windows-update.cjs');
+const {newer}=require('../updater.cjs');
 const {manifestUrl}=require('../update-config.json');
 const version=require('../package.json').version;
+// 从这个版本起，起始版本的更新器会使用增量更新。
+const FIRST_DELTA='0.4.83';
 const win=process.platform==='win32';
 const fixture=process.env.RUNNER_TEMP;
 const data=path.join(win?(process.env.APPDATA||''):path.join(os.homedir(),'Library','Application Support'),'team-toolkit');
@@ -60,19 +63,28 @@ async function inMain(portNumber,expression){
   return answer.result.result.value;
  }finally{await new Promise(resolve=>{socket.onclose=resolve;socket.close();});}
 }
-async function stageOffer(portNumber,offer,payloadURL,payload){
+// files：草稿附件的下载地址 → 本机文件。增量数据包按分段请求返回对应字节。
+async function stageOffer(portNumber,offer,files){
  const inject=(args)=>{
   const load=process.getBuiltinModule('node:module').createRequire(process.resourcesPath+'/app.asar/bootstrap.cjs');
   const session=load('electron').session.fromPartition('toolkit-updates');
-  const {createReadStream}=load('node:fs'),{Readable}=load('node:stream');
-  session.fetch=async url=>{
+  const {createReadStream,statSync}=load('node:fs'),{Readable}=load('node:stream');
+  const network=session.fetch.bind(session);
+  session.fetch=async(url,init={})=>{
    if(url===args.manifest)return Response.json(args.offer);
-   if(url===args.payloadURL)return new Response(Readable.toWeb(createReadStream(args.payload)));
+   const file=args.files[url],range=/^bytes=(\d+)-(\d+)$/.exec(init.headers?.Range||'');
+   if(file&&range){
+    const start=Number(range[1]),end=Number(range[2]);
+    return new Response(Readable.toWeb(createReadStream(file,{start,end})),{status:206,headers:{'content-range':`bytes ${start}-${end}/${statSync(file).size}`}});
+   }
+   if(file)return new Response(Readable.toWeb(createReadStream(file)));
+   // 增量清单引用的已发布数据包照常从 GitHub 分段下载。
+   if(range&&url.endsWith('.delta.pack'))return network(url,init);
    throw Error('Unexpected fixture request '+url);
   };
   return 'draft attached';
  };
- const expression='('+inject.toString()+')('+JSON.stringify({offer,payloadURL,payload,manifest:manifestUrl})+')';
+ const expression='('+inject.toString()+')('+JSON.stringify({offer,files,manifest:manifestUrl})+')';
  assert.equal(await inMain(portNumber,expression),'draft attached');
 }
 async function install(base,workspace){
@@ -121,8 +133,13 @@ async function verify(){
  const payloadAsset=release.assets.find(item=>item.name==='-'+version+'-'+payloadSuffix);
  const before=starting.name.match(/^qa-start-(\d+\.\d+\.\d+)-/)[1],base=path.join(fixture,'starting.'+suffix.split('.').pop());
  const payload=path.join(fixture,'offered.'+payloadSuffix.split('.').pop());
- for(const [item,file] of [[starting,base],[payloadAsset,payload]])await verifyFile(file,{size:item.size,sha256:item.digest.slice(7)});
- const offer={tag_name:'v'+version,body:'桌面端更新验收',assets:release.assets.filter(a=>a.name.startsWith('-'+version+'-')).map(a=>({...a,browser_download_url:assetUrl(a.name)}))};
+ // 增量附件由工作流按原名下载到 RUNNER_TEMP；草稿没有增量附件时只验收完整包方式。
+ const deltaNames=['json','pack'].map(kind=>`ZSZ-Tools-${version}-${win?'win-x64':'mac-arm64'}.delta.${kind}`);
+ const deltaAssets=release.assets.filter(item=>deltaNames.includes(item.name));
+ const fixtures=[[starting,base],[payloadAsset,payload],...deltaAssets.map(item=>[item,path.join(fixture,item.name)])];
+ for(const [item,file] of fixtures)await verifyFile(file,{size:item.size,sha256:item.digest.slice(7)});
+ const files=Object.fromEntries(fixtures.slice(1).map(([item,file])=>[assetUrl(item.name),file]));
+ const offer={tag_name:'v'+version,body:'桌面端更新验收',assets:release.assets.filter(a=>a.name.startsWith('-'+version+'-')||deltaNames.includes(a.name)).map(a=>({...a,browser_download_url:assetUrl(a.name)}))};
  const workspace=await fs.mkdtemp(path.join(fixture,'update-'));
  const executable=await install(base,workspace);
  const rendererPort=await port(),mainPort=await port();
@@ -136,7 +153,7 @@ async function verify(){
   console.log('Baseline window available');
   page.on('pageerror',error=>console.error('Renderer:',error.message));
   assert((await page.locator('#app-version').innerText()).includes('v'+before));
-  await stageOffer(mainPort,offer,assetUrl(payloadAsset.name),payload);
+  await stageOffer(mainPort,offer,files);
   await page.locator('#check-update').click();
   await page.locator('#download-update').click();
   console.log('Update download started');
@@ -144,11 +161,18 @@ async function verify(){
   console.log('Application is preparing the payload');
   assert(await page.locator('#install-update').isHidden());
   await page.locator('#close-update').click();
-  await page.locator('aside [data-view="report"]').click();assert(await page.locator('#report').isVisible());
+  await page.locator('aside [data-view="report"], #home [data-view="report"]').first().click();assert(await page.locator('#report').isVisible());
   await page.locator('#check-update').click();
   await page.locator('#install-update').waitFor({timeout:240000});
   await fs.writeFile(path.join(data,'qa-preserve-setting'),'preserve');
-  console.log('Update prepared');
+  const events=await fs.readFile(path.join(data,'updates','update-events.log'),'utf8').catch(()=>'');
+  const tried=/→ downloading · [^·]+ · 增量/.test(events),mode=tried&&!/改为下载完整安装包/.test(events)?'delta':'full';
+  // 起始版本支持增量更新时必须实际走增量；变化过大改用完整包属正常情况，出错后改用完整包则视为失败。
+  if(deltaAssets.length&&!newer(FIRST_DELTA,before)){
+   assert(tried,'the starting version did not try the incremental update');
+   assert.doesNotMatch(events,/增量更新未完成/,'the incremental update failed and fell back to the full package');
+  }
+  console.log('Update prepared',mode==='delta'?'incrementally':'from the full package');
   const clicked=Date.now();
   await page.locator('#install-update').click({noWaitAfter:true}).catch(error=>{if(!page.isClosed())throw error;});
   const proof=await until('new window receipt',async()=>{
@@ -161,7 +185,7 @@ async function verify(){
   const observed=await osWindow(proof.pid);
   assert.equal(observed.visible,true,'OS did not report a visible restored window');
   assert.equal(await fs.readFile(path.join(data,'qa-preserve-setting'),'utf8'),'preserve');
-  const result={system:process.platform,architecture:process.arch,version,clickToWindowMs:proof.elapsedMs,
+  const result={system:process.platform,architecture:process.arch,version,mode,clickToWindowMs:proof.elapsedMs,
    windowVisible:observed.visible,appFocused:proof.focused,osForeground:observed.focused};
   console.log('PREPARED_UPDATE_RESULT',JSON.stringify(result));
   await closeWindow(proof.pid);
@@ -169,7 +193,7 @@ async function verify(){
   const relaunched=spawn(executable,['--remote-debugging-port='+nextPort],{detached:true,stdio:'ignore'});relaunched.unref();
   const stable=await pageAt(nextPort);browser=stable.browser;
   assert((await stable.page.locator('#app-version').innerText()).includes('v'+version),'original application entry opened the previous version');
-  await stable.page.locator('aside [data-view="price"]').click();assert(await stable.page.locator('#price').isVisible());
+  await stable.page.locator('aside [data-view="price"], #home [data-view="price"]').first().click();assert(await stable.page.locator('#price').isVisible());
   console.log('Original desktop entry reopened the updated interactive application.');
  }catch(error){
   if(browser){const page=browser.contexts()[0]?.pages()[0];if(page)console.error('Update UI:',await page.locator('#update-status').textContent({timeout:1600}).catch(()=>''));}

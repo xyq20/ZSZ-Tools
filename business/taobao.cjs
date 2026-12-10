@@ -50,7 +50,11 @@ function createTaobaoTool({app,win,dialog,safeStorage,progress}){
  async function choose(){
   if(submitting)throw Error('发布结果尚待确认，不能切换批次');
   const r=await dialog.showOpenDialog(win,{title:'选择具体月份/周次的视频目录',properties:['openDirectory']});if(r.canceled)return null;
-  ready=false;choices=null;activeRows=null;const state=await journal();batch=await scanFolder(r.filePaths[0],state.records);return batch;
+  const state=await journal();
+  const nextBatch=await scanFolder(r.filePaths[0],state.records);
+  batch=nextBatch;
+  ready=false;choices=null;activeRows=null;
+  return batch;
  }
  async function prepare(){
   ready=false;choices=null;activeRows=null;
@@ -87,26 +91,44 @@ function createTaobaoTool({app,win,dialog,safeStorage,progress}){
   const state=await journal();const current=await scanFolder(batch.folder,state.records);assertRunnable(current.rows);
   const currentActive=current.rows.filter(row=>activeRows.some(active=>active.file===row.file));
   if(JSON.stringify(currentActive.map(x=>[x.file,x.fingerprint]))!==JSON.stringify(activeRows.map(x=>[x.file,x.fingerprint])))throw Error('发布前视频文件发生变化，请重新选择并核验');
-  const verification=await finalizeBatch(page,choices,{publish:false});
-  choices=verification.choices||[];activeRows=activeRows.filter(row=>choices.some(choice=>choice.file===row.file));
-  if(verification.status!=='ready_for_publish'||!choices.length){ready=false;return {status:verification.status,message:`发布前核验完成：成功 ${choices.length}，跳过 ${(verification.failed||[]).length} 条。`,summary:{success:choices.length,failed:(verification.failed||[]).length,failures:verification.failed||[]}};}
-  await armPublicationResult(page);
-  // Persist before click. A crash or timeout must never unlock a potentially published batch.
-  for(const row of activeRows)state.records[row.fingerprint]={file:row.file,status:'submitted',at:new Date().toISOString()};
-  await writeState(stateFile,state);ready=false;submitting=true;
+  ready=false;
+  submitting=true;
+  let staged=false,notClicked=false;
   try{
-   progress('正在提交整批视频，等待淘宝返回结果；请保持浏览器打开…');
-   await finalizeBatch(page,choices,{publish:true});
+   progress('正在核对已确认的整批视频…');
+   const submission=await finalizeBatch(page,choices,{publish:true,beforeClick:async()=>{
+    await armPublicationResult(page);
+    // Persist intent before attempting the click so an uncertain submission cannot be retried.
+    const at=new Date().toISOString();
+    for(const row of activeRows)state.records[row.fingerprint]={file:row.file,status:'submitted',at};
+    await writeState(stateFile,state);
+    staged=true;
+   }});
+   if(!submission.clicked){
+    notClicked=true;
+    if(staged){
+     for(const row of activeRows)delete state.records[row.fingerprint];
+     try{await writeState(stateFile,state);}
+     catch(cause){throw Error('本批未提交，但无法清除本机预提交记录，请检查存储后再试。',{cause});}
+    }
+    const firstFailure=submission.failed[0];
+    const detail=firstFailure
+     ?`${firstFailure.file} 未通过核验：${firstFailure.error}。`
+     :'千牛的批次或发布按钮状态已变化。';
+    return {status:'blocked',message:`本批未提交。${detail}请重新核验后再确认发布。`};
+   }
+   progress('已提交整批视频，正在等待淘宝回执；请保持浏览器打开…');
    const result=await waitPublicationResult(page,choices);
    for(const row of activeRows)state.records[row.fingerprint].status=result.status;
    if(result.status==='published')state.captions.push(...choices.map(c=>c.caption));
    await writeState(stateFile,state);progress(result.message);return result;
   }catch(error){
+   if(!staged||notClicked)throw error;
    for(const row of activeRows)state.records[row.fingerprint].status='unknown';await writeState(stateFile,state);
    throw Error('发布结果待核实，已锁定本批次，请到淘宝作品管理检查。'+error.message);
   }finally{submitting=false;}
  }
  async function history(){const state=await journal();return Object.values(state.records).sort((a,b)=>b.at.localeCompare(a.at));}
- return {settings,saveKey,login,choose,prepare,publish,history,cleanup:async()=>{if(context){await loginState?.flush();await context.close();}}};
+ return {settings,saveKey,getModelKey:apiKey,login,choose,prepare,publish,history,cleanup:async()=>{if(context){await loginState?.flush();await context.close();}}};
 }
 module.exports={createTaobaoTool,browserPath};

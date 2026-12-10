@@ -68,16 +68,16 @@
     },
     "taobao": {
       "source": "../../../Documents/ChatGPT/淘宝素材上传（谭）",
-      "commit": "5beccac7f0719e83c19264dbd10a2e10c1de36d5",
+      "commit": "e1a2ddb6c42443bf771433825de92a39708d8c40",
       "dirty": false,
       "files": {
         "scripts/fill-batch.js": {
           "target": "modules/taobao/scripts/fill-batch.js",
-          "sha256": "c18fe10a818ea95454a86522d2691f916904dfc8ed231202e2a43421dc3d07f3"
+          "sha256": "4c16420f956407dc740f2b66267dcb69f5afddb1d5be28dfa70327da34262ecb"
         },
         "scripts/finalize-batch.js": {
           "target": "modules/taobao/scripts/finalize-batch.js",
-          "sha256": "d17a4b422cf75049a4950d527ce3cbc26e9a6b0c82106218b4643d6513245780"
+          "sha256": "a7f3276847783d31a1ebcba4bd95945f55ca41baae68e86276916657a52d4f0b"
         },
         "scripts/run-prepared-batch.js": {
           "target": "modules/taobao/scripts/run-prepared-batch.js",
@@ -97,7 +97,7 @@
         },
         "scripts/catalog.js": {
           "target": "modules/taobao/scripts/catalog.js",
-          "sha256": "185d1591c5969f88790f033b6f2433488eaf4dc40227e577d42e8883475b5465"
+          "sha256": "a96ac66386746394389eed84d56dac6127062a74da9338cbede498ccad4afee2"
         },
         "scripts/model.js": {
           "target": "modules/taobao/scripts/model.js",
@@ -109,7 +109,7 @@
         },
         "scripts/platform.js": {
           "target": "modules/taobao/scripts/platform.js",
-          "sha256": "9715d75336a27b54e882d0d30c106256aa4f4596cf3981a2f0106c1d80ce0d3b"
+          "sha256": "69324982f4d3dfb86d192e20905362bd57c33877585ea844aa0563184464ef41"
         },
         "scripts/publication-result.js": {
           "target": "modules/taobao/scripts/publication-result.js",
@@ -125,7 +125,7 @@
         },
         "test/workflow.test.js": {
           "target": "test/taobao-core.test.cjs",
-          "sha256": "2bc252e937d255c1bf1a3168238219c2ac940b6cffee1a0b889e8d9e1df3e63b"
+          "sha256": "850fa276b174c3927414603c82470ebb2d1e8b67744b740c81533a3c7b7af5ee"
         },
         "test/validate-choices.test.js": {
           "target": "test/taobao-validation.test.cjs",
@@ -182,7 +182,7 @@
     },
     "taobao-reminders": {
       "source": "../../../Documents/ChatGPT/淘宝7天提醒（谭）",
-      "commit": "4019cf3ae4e52d66d7b3c485a30f6685da096bb0",
+      "commit": "40cf5e9eb5f3ce35e2674a43b6658734dc490258",
       "dirty": false,
       "files": {
         "qianniu.py": {
@@ -191,7 +191,7 @@
         },
         "remind.py": {
           "target": "business/taobao-reminders-python/remind.py",
-          "sha256": "1c80e332c919ca218d44b7f1725df13a50f139d3baed3f8102311da9f99c6503"
+          "sha256": "e8a133baaa5392e8e4def10de77f82a7ead635ce1ea1a628d211e7f892643bc4"
         }
       }
     },
@@ -260,20 +260,20 @@
     },
     "taobao-soutu": {
       "source": "../../../Documents/ChatGPT/搜推素材（小林）",
-      "commit": "3c18f29c5a48dcd16ac4f3a596dda5837fa29930",
-      "dirty": false,
+      "commit": "61d016911f34b5e630995c08a3374a98d3a7e742",
+      "dirty": true,
       "files": {
         "src/browser.mjs": {
           "target": "modules/taobao-soutu/browser.mjs",
-          "sha256": "d198a933350b81153b2f1c7064bb917116767881854e0ad5f7f3c00f9e3a902f"
+          "sha256": "71a0cd57e0bf9749ede6c955e6d12bff4c8b924e8f7be17ac54cce6d9c82a767"
         },
         "src/materials.mjs": {
           "target": "modules/taobao-soutu/materials.mjs",
-          "sha256": "7283fcf9bdd830004f5004200b2a903c35f7d35e9dc13a36e27c783da0c0b869"
+          "sha256": "44828fe20b30afc4c2d829bd03985971a8ac59353ab296b20b791d79ac6c1f0e"
         },
-        "src/image-color.mjs": {
-          "target": "modules/taobao-soutu/image-color.mjs",
-          "sha256": "972398f3c00c4ecf654efe5bd321419b770877ee93f5e4b886fb1601e482c4e0"
+        "src/deepseek-match.mjs": {
+          "target": "modules/taobao-soutu/deepseek-match.mjs",
+          "sha256": "4756cf98e6ccf62625442922574d3e56d0c8b3fab2a1606a1829edac5a68c70f"
         },
         "src/state.mjs": {
           "target": "modules/taobao-soutu/state.mjs",
@@ -281,38 +281,45 @@
         },
         "src/workflow.mjs": {
           "target": "modules/taobao-soutu/workflow.mjs",
-          "sha256": "2d086403c520b3f185735059ec5492d7c5922cd50f3c0f12c4c285893123c1a6"
-        },
-        "src/ocr.mjs": {
-          "target": "modules/taobao-soutu/ocr.mjs",
-          "sha256": "7811bcd21d5b5a76c13989ecedf57de8599221c83a083d1a8b9dc955c55a5ec2"
-        },
-        "src/recognize.m": {
-          "target": "modules/taobao-soutu/recognize.m",
-          "sha256": "d7f34716386fbff3da74b4df09d0f89ba9bd89cbcf43a96603c7029106c1dd43"
-        },
-        "src/recognize.ps1": {
-          "target": "modules/taobao-soutu/recognize.ps1",
-          "sha256": "2607a7d959da14c23d03316b8cfc0c068f310e1516e91440e014b0e55ed5c893"
+          "sha256": "79967bbecb8cf0c6216f82541112c8ca6672b9973707a8b22a2aa44a34fbf6bf"
         },
         "config.example.json": {
           "target": "modules/taobao-soutu/defaults.json",
-          "sha256": "fed73f0786e6148776ac3c27f9e58798be44de011b6ae62a68647df6122681fc"
+          "sha256": "f8d949d4781457c905e34180e3306ff7edaa047ab4b57107a3ad5d3f273577f6"
         }
       }
     },
     "return-rate": {
       "source": "../../../Documents/ChatGPT/退货率（双姐）",
-      "commit": "95304db7275398245d66cc2756a7682d997e2e55",
+      "commit": "07141512345d29857ada55db8ee6edf0facfd0a4",
       "dirty": false,
       "files": {
         "return_report.py": {
           "target": "business/return-rate-python/return_report.py",
-          "sha256": "26568e3d8fd9827530fda2af421426ddb8f591b9a48d6408dab8ccc97c772323"
+          "sha256": "cd55471cab6da3f34f52fc4a2f499e9c09475010afaf6a1355d5ffbefe69645f"
         },
         "report-query.json": {
           "target": "business/return-rate-python/report-query.json",
           "sha256": "285f0fa9684ef09484c88ce663c083d07b24229854779c6e1df46633efa61351"
+        },
+        "excluded-codes.json": {
+          "target": "business/return-rate-python/excluded-codes.json",
+          "sha256": "a24f1fdad3e175ef299fd5182cd33d6e5e7723b4b9998e9233cb750aa682a5a7"
+        }
+      }
+    },
+    "erp-stock-rules": {
+      "source": "../../../Documents/ChatGPT/上传库存规则批量点击（谭）",
+      "commit": "68f38031c7b9d147217212356e3770c6ffb89cf6",
+      "dirty": false,
+      "files": {
+        "upload_rules.py": {
+          "target": "business/erp-stock-rules-python/upload_rules.py",
+          "sha256": "052110ae2f951b11c3e1e50ac94f6c25b544c4ad81d5237ce89d66881d31d766"
+        },
+        "toolbox_bridge.py": {
+          "target": "business/erp-stock-rules-python/bridge.py",
+          "sha256": "e8d1e1aaccf67cf09c521db71256e3b2e2daa9da23849a501bc46d53bab83b9f"
         }
       }
     }

@@ -1,8 +1,8 @@
-import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { COMPLETED_DIRECTORY, prepareImages, productKey, scanMaterials, selectProductId } from './materials.mjs';
-import { groupImageColor, matchProductImageColor, productImageColors } from './image-color.mjs';
+import { matchWithDeepSeek } from './deepseek-match.mjs';
 import { saveState } from './state.mjs';
 
 export const seconds = milliseconds => `${(milliseconds / 1000).toFixed(1)} 秒`;
@@ -30,49 +30,54 @@ export async function lockPublishSource(source) {
   };
 }
 
-export async function resolveJobs(material, jobs, verifyMapped = false, onStage) {
+export async function resolveJobs(material, jobs, {
+  verifyMapped = false, onStage, getModelKey, fetchImpl, onUnmatched,
+} = {}) {
   const resolved = [];
   const byKeyword = Map.groupBy(jobs, ({ group }) => group.keyword);
   for (const [keyword, related] of byKeyword) {
     const needsSearch = verifyMapped || related.some(job => !job.itemId);
     const products = needsSearch
-      ? await material.retry(() => material.productCandidates(keyword, { ocr: verifyMapped && material.config.ocr }), onStage)
+      ? await material.retry(() => material.productCandidates(keyword), onStage)
       : [];
-    let checkedOcr = verifyMapped;
-    let imageColors;
+    let portraits;
     for (const { group, itemId } of related) {
-      if (verifyMapped && itemId && !products.some(product => product.id === itemId)) {
-        throw new Error(`「${group.key}」配置的 ${itemId} 未在商品搜索结果中找到`);
-      }
-      let resolvedId = itemId;
-      let matchedColor;
-      if (!resolvedId) {
-        let match = textMatch(group, products);
-        if (match.error && group.color && products.length && !checkedOcr && material.config.ocr) {
-          onStage?.('正在读取商品图片上的颜色文字');
-          await material.addOcrText(products);
-          checkedOcr = true;
-          await material.checkAccess();
-          match = textMatch(group, products);
+      try {
+        if (verifyMapped && itemId && !products.some(product => product.id === itemId)) {
+          throw new Error(`「${group.key}」配置的 ${itemId} 未在商品搜索结果中找到`);
         }
-        resolvedId = match.itemId;
-        if (!resolvedId && products.length > 1) {
-          onStage?.(`${group.key} · 正在比对商品主图和素材颜色`);
-          const color = await groupImageColor(group);
-          if (!color) throw new Error(`分组图片颜色未能互相印证。 ${match.error.message}`, { cause: match.error });
-          imageColors ??= await productImageColors(await material.productPortraits(products));
-          resolvedId = matchProductImageColor({ keyword, color }, products, imageColors);
-          if (!resolvedId) {
-            const reason = imageColors.size < products.length ? '有候选主图无法读取' : '图片颜色无法唯一匹配';
-            throw new Error(`${reason}。 ${match.error.message}`, { cause: match.error });
+        let resolvedId = itemId;
+        let modelMatch;
+        if (!resolvedId) {
+          const match = textMatch(group, products);
+          resolvedId = match.itemId;
+          if (!resolvedId && products.length > 1) {
+            const apiKey = (await getModelKey?.())?.trim();
+            if (!apiKey) throw new Error(`请先配置 DeepSeek API 密钥。 ${match.error.message}`);
+            onStage?.('正在读取千牛候选主图');
+            if (!portraits) {
+              portraits = await material.productPortraits(products);
+              const missing = products.filter(({ id }) => !portraits.has(id));
+              if (missing.length) {
+                onStage?.('千牛部分候选主图暂未读到，正在重试', 'retry');
+                await delay(650);
+                onStage?.('正在重读缺失的千牛主图', 'active');
+                for (const [id, image] of await material.productPortraits(missing)) portraits.set(id, image);
+              }
+            }
+            modelMatch = await matchWithDeepSeek({ group, products, portraits, apiKey, fetchImpl, onStage });
+            await material.checkAccess();
+            resolvedId = modelMatch.itemId;
           }
-          matchedColor = color;
+          if (!resolvedId) throw match.error;
         }
-        if (!resolvedId) throw match.error;
+        resolved.push({ group, itemId: resolvedId, title: products.find(product => product.id === resolvedId)?.title ?? '',
+          ...(modelMatch && { matchedBy: 'deepseek', matchReason: modelMatch.reason }) });
+      } catch (error) {
+        if (!onUnmatched) throw error;
+        await material.checkAccess();
+        onUnmatched({ group, error });
       }
-      const ocr = Boolean(products.find(product => product.id === resolvedId)?.ocrText);
-      resolved.push({ group, itemId: resolvedId, ocr, title: products.find(product => product.id === resolvedId)?.title ?? '',
-        ...(matchedColor && { matchedBy: 'image-color', matchedColor }) });
     }
   }
   return resolved;
@@ -88,18 +93,79 @@ export async function archivesFor(config, groups, resolved) {
     if (names.length !== 1) throw new Error(`无法确定归档所需的原目录「${keyword}」`);
     const original = join(config.source, names[0].name);
     const destination = join(config.source, COMPLETED_DIRECTORY, names[0].name);
-    await assertArchiveDestination(destination);
+    await archiveDirectory(destination);
     result.set(keyword, { jobs, original, destination });
   }
   return result;
 }
 
-async function assertArchiveDestination(path) {
-  const existing = await lstat(path).catch(error => {
+async function fileAt(path) {
+  return lstat(path).catch(error => {
     if (error.code === 'ENOENT') return null;
     throw error;
   });
-  if (existing) throw new Error(`归档目录已有同名文件：${path}`);
+}
+
+async function archiveDirectory(path) {
+  const existing = await fileAt(path);
+  if (existing && !existing.isDirectory()) throw new Error(`归档位置不是实体目录：${path}`);
+  return existing;
+}
+
+const groupOrder = new Intl.Collator('zh-CN', { numeric: true });
+const groupNumber = /^\d+$/;
+const folderMetadata = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini)$/i;
+
+async function mergeArchive(original, destination) {
+  const archived = await readdir(destination);
+  const entries = await readdir(original, { withFileTypes: true });
+  const groups = entries.filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .sort((a, b) => groupOrder.compare(a.name, b.name));
+  let nextGroup = 3n;
+  for (const name of archived) {
+    if (groupNumber.test(name) && BigInt(name) >= nextGroup) nextGroup = BigInt(name) + 1n;
+  }
+  const moved = [];
+
+  async function move(from, name) {
+    let target;
+    if (!name || groupNumber.test(name)) {
+      do target = join(destination, String(nextGroup++));
+      while (await fileAt(target));
+    } else {
+      target = join(destination, name);
+      for (let index = 2; await fileAt(target); index++) {
+        target = join(destination, `${name}（${index}）`);
+      }
+    }
+    await rename(from, target);
+    moved.push({ from, target });
+  }
+
+  try {
+    for (const group of groups) await move(join(original, group.name), group.name);
+    const remaining = await readdir(original, { withFileTypes: true });
+    if (remaining.some(entry => !entry.isFile() || !folderMetadata.test(entry.name))) {
+      await move(original);
+      return;
+    }
+    for (const entry of remaining) await unlink(join(original, entry.name));
+    await rmdir(original);
+  } catch (error) {
+    const rollbackErrors = [];
+    for (const { from, target } of moved.reverse()) {
+      try {
+        if (await fileAt(from)) throw new Error(`原目录已被占用：${from}`);
+        await rename(target, from);
+      } catch (rollbackError) {
+        rollbackErrors.push(rollbackError);
+      }
+    }
+    if (rollbackErrors.length) {
+      throw new Error('部分组已移入「已上」，请检查已上和待办目录后继续归档。', { cause: error });
+    }
+    throw error;
+  }
 }
 
 async function archiveIfComplete(config, state, archives, keyword, onProgress) {
@@ -113,8 +179,11 @@ async function archiveIfComplete(config, state, archives, keyword, onProgress) {
   const folder = join(config.source, COMPLETED_DIRECTORY);
   await mkdir(folder, { recursive: true });
   if (!(await lstat(folder)).isDirectory()) throw new Error(`归档位置不是实体目录：${folder}`);
-  await assertArchiveDestination(entry.destination);
-  await rename(entry.original, entry.destination);
+  if (await archiveDirectory(entry.destination)) {
+    await mergeArchive(entry.original, entry.destination);
+  } else {
+    await rename(entry.original, entry.destination);
+  }
   archives.delete(keyword);
   onProgress(`已移入「已上」 ${keyword}`);
   return keyword;
@@ -145,7 +214,7 @@ export async function runResolved({ material, config, runtime, resolved, archive
     }
   };
   onBatch?.('检查已发布记录和归档条件');
-  await archive();
+  if (publish) await archive();
   for (const [key, { group, itemId }] of unique) {
     const stage = (message, kind) => onBatch?.(`${group.key} · ${message}`, kind);
     const remainingDelay = lastSubmit + config.jobDelayMs - Date.now();

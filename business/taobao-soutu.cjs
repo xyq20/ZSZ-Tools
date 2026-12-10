@@ -1,8 +1,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { browserPath } = require('./taobao.cjs');
+const { createTaobaoLoginState } = require('./taobao-login-state.cjs');
 
 const defaults = require('../modules/taobao-soutu/defaults.json');
+const materialOrigin = new URL(defaults.materialUrl).origin;
 
 let bundle;
 function loadCore() {
@@ -15,7 +17,8 @@ function loadCore() {
   return bundle;
 }
 
-function createTaobaoSoutuTool({ app, win, dialog, shell, progress, coreLoader = loadCore, findBrowser = browserPath }) {
+function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress, getModelKey, fetchModel,
+  coreLoader = loadCore, findBrowser = browserPath, platform = process.platform }) {
   const runtime = path.join(app.getPath('userData'), 'taobao-soutu');
   const suggested = process.platform === 'win32' ? '\\\\GONGXIANG\\美工文件\\搜推素材' : defaults.source;
   let source;
@@ -23,40 +26,62 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, progress, coreLoader =
   let ready;
   let context;
   let material;
+  let loginState;
 
-  const config = () => ({
-    ...defaults,
-    source,
-    ...(app.isPackaged && process.platform === 'darwin'
-      ? { ocrExecutable: path.join(process.resourcesPath, 'soutu-ocr') }
-      : {}),
-  });
+  const config = () => ({ ...defaults, source });
 
   async function browser() {
     if (context && material && !material.page.isClosed()) return material;
-    const executablePath = findBrowser();
-    if (!executablePath) throw Error('请先安装 Google Chrome 或 Microsoft Edge。');
     const core = await coreLoader();
-    const opened = await core.launchBrowser(runtime, { ...config(), executablePath });
-    context = opened;
-    opened.on('close', () => {
-      if (context === opened) {
-        context = null;
-        material = null;
-        ready = null;
-      }
-    });
+    if (!context) {
+      const executablePath = findBrowser();
+      if (!executablePath) throw Error('请先安装 Google Chrome 或 Microsoft Edge。');
+      const opened = await core.launchBrowser(runtime, { ...config(), executablePath, restorePreviousSession: platform === 'darwin' });
+      const savedLogin = platform !== 'darwin' && safeStorage ? createTaobaoLoginState({
+        context: opened,
+        file: path.join(runtime, 'session-cookies.bin'),
+        encryption: safeStorage,
+        onError: message => progress(message),
+      }) : null;
+      context = opened;
+      loginState = savedLogin;
+      opened.on('close', () => {
+        savedLogin?.stop();
+        if (context === opened) {
+          context = null;
+          material = null;
+          ready = null;
+          loginState = null;
+        }
+      });
+      await savedLogin?.restore();
+      if (context !== opened) throw Error('独立 Chrome 窗口已关闭');
+      savedLogin?.start();
+    }
+    const opened = context;
+    const savedLogin = loginState;
     const page = opened.pages()[0] ?? await opened.newPage();
+    if (savedLogin) {
+      page.on('framenavigated', frame => {
+        if (frame === page.mainFrame() && new URL(frame.url()).origin === materialOrigin) void savedLogin.save();
+      });
+    }
     material = new core.MaterialPage(page, config());
     return material;
   }
 
   async function cleanup() {
     const opened = context;
+    const savedLogin = loginState;
     context = null;
     material = null;
     ready = null;
-    await opened?.close();
+    loginState = null;
+    try {
+      await savedLogin?.flush();
+    } finally {
+      await opened?.close();
+    }
   }
 
   async function scan() {
@@ -77,6 +102,7 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, progress, coreLoader =
     try {
       await page.checkAccess();
       await page.enter();
+      await loginState?.save();
       return { message: '千牛素材中心已就绪，后续操作会复用该会话。' };
     } catch (error) {
       if (!error.message.includes('会话未登录或已过期')) throw error;
@@ -136,10 +162,10 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, progress, coreLoader =
     const state = await core.readState(runtime);
     const resolved = [];
     const missing = [];
-    const matchedRow = ({ group, itemId, title, matchedColor }) => {
+    const matchedRow = ({ group, itemId, title, matchedBy, matchReason }) => {
       const previous = state[core.productKey(group, itemId)];
-      const status = matchedColor ? `核对通过（图片颜色：${matchedColor}）` : '核对通过';
-      return { key: group.key, itemId, title, status: previous?.status === 'published' ? '已发布，跳过提交' : status };
+      const status = matchedBy === 'deepseek' ? '核对通过（DeepSeek）' : '核对通过';
+      return { key: group.key, itemId, title, matchReason, status: previous?.status === 'published' ? '已发布，跳过提交' : status };
     };
     const missingRow = (group, error) => ({ key: group.key, error: error.message, status: '待核对' });
     for (const [keyword, related] of Map.groupBy(jobs, job => job.group.keyword)) {
@@ -151,10 +177,16 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, progress, coreLoader =
           automatic.map(({ group }) => ({ key: group.key, status: '核对中' })));
         let updates;
         try {
-          const matches = await core.resolveJobs(page, automatic, false,
-            (message, stage) => report(`${label} · ${message}`, stage));
+          const unmatched = [];
+          const matches = await core.resolveJobs(page, automatic, {
+            getModelKey,
+            fetchImpl: fetchModel,
+            onStage: (message, stage) => report(`${label} · ${message}`, stage),
+            onUnmatched: ({ group, error }) => unmatched.push(missingRow(group, error)),
+          });
           resolved.push(...matches);
-          updates = matches.map(matchedRow);
+          missing.push(...unmatched);
+          updates = [...matches.map(matchedRow), ...unmatched];
         } catch (error) {
           await page.checkAccess();
           updates = automatic.map(({ group }) => missingRow(group, error));
@@ -185,8 +217,9 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, progress, coreLoader =
     const pending = Object.values(state).find(entry => entry.status === 'pending');
     if (resolved.length && !pending) ready = { source, resolved, skipped: missing.length };
     report(pending
-      ? `「${pending.group}」有待确认的发布记录，请先核对`
-      : missing.length ? `${missing.length} 组待核对，请检查商品 ID` : '请检查匹配结果，再确认发布',
+      ? `「${pending.group}」有待确认的发布记录，请点「核对待确认记录」`
+      : missing.length ? (resolved.length ? `可发布 ${resolved.length} 组，另有 ${missing.length} 组待核对`
+        : '本批暂无核对通过的组，请查看各组原因') : '请检查匹配结果，再确认发布',
     pending ? 'pending' : missing.length ? 'partial' : 'done', resolved.length);
     return { rows, ready: Boolean(ready), pending: pending?.group || '', matched: resolved.length };
   }

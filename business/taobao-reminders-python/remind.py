@@ -22,7 +22,8 @@ LOCAL = Path(os.environ.get("TAOBAO_REMINDER_STATE_DIR") or
              Path.home() / "Library" / "Application Support" / "TaobaoProductReminders" / "state")
 BEIJING = ZoneInfo("Asia/Shanghai")
 MILESTONES = (7, 15)
-MAX_PRODUCT_AGE_DAYS = 16
+REMINDER_DELAY_DAYS = 1
+MAX_PRODUCT_AGE_DAYS = max(MILESTONES) + REMINDER_DELAY_DAYS + 1
 
 
 @dataclass(frozen=True)
@@ -48,9 +49,9 @@ def due_groups(products, first_day, today, recorded):
     groups = {}
     for item in products:
         for age in MILESTONES:
-            due = item.created_at.date() + timedelta(days=age)
-            if first_day <= due <= today and (item.item_id, age) not in recorded:
-                groups.setdefault((due, age), []).append(item)
+            send_day = item.created_at.date() + timedelta(days=age + REMINDER_DELAY_DAYS)
+            if first_day <= send_day <= today and (item.item_id, age) not in recorded:
+                groups.setdefault((send_day, age), []).append(item)
     return sorted(groups.items())
 
 
@@ -58,9 +59,10 @@ def clean_text(value, limit):
     return " ".join(value.split()).translate(str.maketrans("<>", "＜＞"))[:limit]
 
 
-def message(due, age, items, mention, part, parts):
+def message(send_day, age, items, mention, part, parts):
+    milestone_day = send_day - timedelta(days=REMINDER_DELAY_DAYS)
     suffix = f"（{part}/{parts}）" if parts > 1 else ""
-    lines = [f"【淘宝商品满 {age} 天提醒】{suffix}", f"{mention}，以下商品于 {due:%Y-%m-%d} 创建满 {age} 天。"]
+    lines = [f"【淘宝商品满 {age} 天提醒】{suffix}", f"{mention}，以下商品于 {milestone_day:%Y-%m-%d} 创建满 {age} 天。"]
     for item in items:
         details = [f"商品 ID {item.item_id}"]
         if item.code:
@@ -71,9 +73,10 @@ def message(due, age, items, mention, part, parts):
 
 
 def empty_message(today, product_count, mention):
+    milestones = "或".join(f"满 {age} 天" for age in MILESTONES)
     return (
         f"【淘宝商品巡检】\n{mention}，{today:%Y-%m-%d} 已巡检 {product_count} 件近期创建的商品。\n"
-        "本次没有需要发送的满 7 天或满 15 天提醒。"
+        f"本次没有需要发送的{milestones}提醒。"
     )
 
 
@@ -208,10 +211,10 @@ def run(db, args, today):
         else:
             send_empty_notice(db, webhook, today, content)
 
-    for (due, age), items in groups:
+    for (send_day, age), items in groups:
         batches = [items[i:i + 10] for i in range(0, len(items), 10)]
         for part, batch in enumerate(batches, 1):
-            content = message(due, age, batch, mention, part, len(batches))
+            content = message(send_day, age, batch, mention, part, len(batches))
             if args.dry_run:
                 print(content, end="\n\n")
                 continue
@@ -219,7 +222,7 @@ def run(db, args, today):
             with db:
                 db.executemany(
                     "INSERT INTO delivery VALUES (?, ?, ?, 'sending')",
-                    [(item_id, milestone, due.isoformat()) for item_id, milestone in keys],
+                    [(item_id, milestone, send_day.isoformat()) for item_id, milestone in keys],
                 )
             try:
                 send_webhook(webhook, content)

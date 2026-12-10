@@ -1,5 +1,7 @@
 const disk = require('node:fs');
 const fs = disk.promises;
+// 删除版本槽要把其中的 app.asar 当普通文件处理，不能用 Electron 带 asar 支持的文件接口。
+const physical = process.versions.electron ? require('original-fs').promises : fs;
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {execFileSync} = require('node:child_process');
@@ -50,7 +52,7 @@ async function cleanRetired(store,running) {
       const marker=await fs.lstat(path.join(directory,'.toolkit-retired')).catch(()=>null);
       if(!marker?.isFile())continue;
     }
-    await fs.rm(directory,{recursive:true,force:true,maxRetries:2,retryDelay:100}).catch(()=>{});
+    await physical.rm(directory,{recursive:true,force:true,maxRetries:2,retryDelay:100}).catch(()=>{});
   }
 }
 async function prepareStore(executable, current) {

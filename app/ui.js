@@ -1,47 +1,103 @@
-const views=['home','report','price','monthly','return-rate','taobao','taobao-reminders','taobao-stock','taobao-soutu','sycm'];
-const labels={home:'项目总览',report:'丹姐 / 丹姐表格',price:'三公 / 批量导入价格',monthly:'双姐 / 分级总表','return-rate':'双姐 / 退货率报表',taobao:'谭 / 淘宝素材上传','taobao-reminders':'谭 / 淘宝商品提醒','taobao-stock':'三公 / 自动库存填写','taobao-soutu':'小林 / 千牛搜推素材',sycm:'董卓 / 生意参谋数据抓取'};
+const search = document.getElementById('search');
+const resetFilters = document.getElementById('reset-filters');
+const peopleNav = document.getElementById('people-nav');
+const normalizeSearch = value => value.normalize('NFKC').trim().toLowerCase();
+const projects = new Map();
+const projectGroups = [...document.querySelectorAll('.project-group')].map(group => {
+ const person = group.dataset.person;
+ const owner = group.querySelector('h2').textContent;
+ const entries = [...group.querySelectorAll('.project-link')].map(button => {
+  const project = {
+   name: button.querySelector('.project-title').textContent,
+   owner,
+   person,
+   row: button.closest('li'),
+   keywords: normalizeSearch(`${owner} ${button.textContent} ${button.dataset.keywords}`),
+  };
+  projects.set(button.dataset.view, project);
+  return project;
+ });
+ const nav = document.createElement('button');
+ nav.type = 'button';
+ nav.className = 'person-link';
+ nav.dataset.view = 'home';
+ nav.dataset.person = person;
+ const count = document.createElement('span');
+ count.className = 'nav-count';
+ count.setAttribute('aria-hidden', 'true');
+ count.textContent = entries.length;
+ nav.append(group.querySelector('.person-avatar').cloneNode(true), owner, count);
+ peopleNav.append(nav);
+ return {group, person, entries, count: group.querySelector('.person-count')};
+});
+document.querySelector('.overview-link .nav-count').textContent = projects.size;
+const views = ['home', ...projects.keys(), 'ops'];
+const navButtons = [...document.querySelectorAll('aside [data-view]')];
+let selectedPerson = 'all';
+
+function filterProjects() {
+ const query = normalizeSearch(search.value);
+ const terms = query.split(/\s+/).filter(Boolean);
+ let visible = 0;
+ for (const {group, person, entries, count} of projectGroups) {
+  const isSelected = selectedPerson === 'all' || selectedPerson === person;
+  group.classList.toggle('person-selected', selectedPerson === person);
+  let matches = 0;
+  for (const project of entries) {
+   const show = isSelected && terms.every(term => project.keywords.includes(term));
+   project.row.hidden = !show;
+   if (show) matches++;
+  }
+  group.hidden = matches === 0;
+  count.textContent = `${matches} 项`;
+  visible += matches;
+ }
+ resetFilters.hidden = !query;
+ document.getElementById('empty').hidden = visible > 0;
+ document.getElementById('result-count').textContent = `共 ${visible} 个项目`;
+}
+search.addEventListener('input', filterProjects);
+resetFilters.addEventListener('click', () => {
+ search.value = '';
+ filterProjects();
+ search.focus();
+});
+filterProjects();
+
 const stockSection=document.createElement('section');
 stockSection.id='taobao-stock';stockSection.hidden=true;
 stockSection.innerHTML='<h1>自动库存填写（三公）</h1><p>中古Remake商店 · 按 Excel 二店名称和 SKU 商家编码同步库存</p><div class="toolbar"><button id="taobao-stock-login" data-job>打开二店登录</button><button id="taobao-stock-verify-login" data-job>检查登录</button><button id="taobao-stock-choose" data-job>选择库存 Excel</button><button id="taobao-stock-start" data-job>开始填写库存</button><button id="taobao-stock-resume" data-job>继续未完成任务</button><button id="taobao-stock-report" data-job>查看简洁报告</button></div><p id="taobao-stock-book">尚未选择库存表</p><p id="taobao-stock-progress" role="status" aria-live="polite">登录和任务记录保存在本机。任务中断后可继续处理。</p>';
 document.querySelector('main').insertBefore(stockSection,document.querySelector('main .status'));
-for(const button of document.querySelectorAll('[data-view]'))button.addEventListener('click',()=>{
+document.addEventListener('click',event=>{
+ const button=event.target.closest('button[data-view]');
+ if(!button)return;
  const name=button.dataset.view;
+ const project=projects.get(name);
+ if(name==='home'){
+  selectedPerson=button.dataset.person||'all';
+  filterProjects();
+ }
  for(const id of views)document.getElementById(id).hidden=id!==name;
- document.getElementById('crumb').textContent=labels[name];
- for(const nav of document.querySelectorAll('aside [data-view]')){
-  const active=nav.dataset.view===name;
+ document.getElementById('crumb').textContent=project?`${project.owner} / ${project.name}`:name==='ops'?'本机诊断':'项目总览';
+ const person=name==='home'?selectedPerson:project?.person;
+ for(const nav of navButtons){
+  const active=person?nav.dataset.person===person:nav.dataset.view===name;
   nav.classList.toggle('active',active);
-  if(active)nav.setAttribute('aria-current','page');else nav.removeAttribute('aria-current');
+  if(active)nav.setAttribute('aria-current',project?'location':'page');else nav.removeAttribute('aria-current');
  }
  window.scrollTo(0,0);
- if(name==='taobao-reminders')loadReminders();
- if(name==='return-rate')loadReturnRateConfig();
-});
-const search=document.getElementById('search');
-const ownerFilters=[...document.querySelectorAll('[data-owner-filter]')];
-const ownerGroups=[...document.querySelectorAll('[data-owner]')];
-let selectedOwner='all';
-function filterProjects(){
- const query=search.value.trim().toLowerCase();
- let visible=0;
- for(const group of ownerGroups){
-  let groupVisible=0;
-  for(const card of group.querySelectorAll('[data-search]')){
-   card.hidden=!(selectedOwner==='all'||selectedOwner===group.dataset.owner)||!card.dataset.search.toLowerCase().includes(query);
-   if(!card.hidden)groupVisible++;
-  }
-  group.hidden=groupVisible===0;
-  group.querySelector('.owner-count').textContent=groupVisible+' 个项目';
-  visible+=groupVisible;
+ openToolName=name;
+ refreshPending=true;
+ refreshToolWhenIdle();
+ if(name==='ops') diagnostics.open(button.dataset.focus);
+ const control=document.getElementById(button.dataset.focus);
+ if(control&&!control.disabled){for(let d=control.closest('details');d;d=d.parentElement?.closest('details'))d.open=true;control.focus();}
+ else if(button.closest('[hidden]')){
+  const heading=document.getElementById(name).querySelector('h1');
+  heading.tabIndex=-1;
+  heading.focus({preventScroll:true});
  }
- for(const button of ownerFilters)button.setAttribute('aria-pressed',String(button.dataset.ownerFilter===selectedOwner));
- document.getElementById('empty').hidden=visible>0;
- document.getElementById('result-count').textContent=(selectedOwner==='all'?'共 ':selectedOwner+' · ')+visible+' 个项目';
-}
-search.addEventListener('input',filterProjects);
-for(const button of ownerFilters)button.addEventListener('click',()=>{selectedOwner=button.dataset.ownerFilter;filterProjects();});
-document.getElementById('reset-filters').addEventListener('click',()=>{selectedOwner='all';search.value='';filterProjects();search.focus();});
-filterProjects();
+});
 const checkButton=document.getElementById('check-update');
 const downloadButton=document.getElementById('download-update');
 const installButton=document.getElementById('install-update');
@@ -53,7 +109,8 @@ window.desktop?.getVersion().then(v=>document.getElementById('app-version').text
 const updateDialog=document.getElementById('update-dialog');
 document.getElementById('close-update').addEventListener('click',()=>updateDialog.close());
 function renderUpdate(r){
- const messages={idle:'点击检查更新获取新版。',checking:'正在检查更新…',current:'当前已是最新版本（v'+r.current+'）。',available:r.message||'发现新版本 v'+r.latest+'，可直接下载更新。',unsupported:r.message||'当前系统或芯片的安装包尚未发布。',error:r.message,downloading:'正在下载 v'+r.latest+'，可以关闭此窗口继续工作。',preparing:r.message,downloaded:r.message||'新版已准备好，可重启更新。',installing:r.message||'正在准备更新…'};
+ diagnostics?.renderUpdate(r);
+ const messages={idle:'点击检查更新获取新版。',checking:'正在检查更新…',current:'当前已是最新版本（v'+r.current+'）。',available:r.message||'发现新版本 v'+r.latest+'，可直接下载更新。',unsupported:r.message||'当前系统或芯片的安装包尚未发布。',error:r.message,downloading:r.message||'正在下载 v'+r.latest+'，可以关闭此窗口继续工作。',preparing:r.message,downloaded:r.message||'新版已准备好，可重启更新。',installing:r.message||'正在准备更新…'};
  updateStatus.textContent=messages[r.status]||'请重新检查更新。';
  const notes=document.getElementById('update-notes'),notesDetails=document.getElementById('update-notes-details');
  notes.textContent=r.notes||'';notesDetails.hidden=!r.notes;
@@ -65,14 +122,15 @@ function renderUpdate(r){
  if(r.status==='preparing')bar.removeAttribute('value');else bar.value=percent;
  document.getElementById('update-percent').textContent=r.status==='preparing'?'':percent+'%';
  document.getElementById('update-progress-label').textContent=r.status==='preparing'?'正在准备新版':r.status==='downloaded'?'更新已就绪':r.status==='installing'?'正在重启':'下载进度';
- const transferred=r.status==='downloading'?r.bytes:r.size;
+ const total=r.mode==='delta'?r.total:Number.isFinite(r.total)?r.total:r.size,transferred=r.status==='downloading'?r.bytes:total;
  const route=r.network==='system-proxy'?'系统代理':r.network==='direct'?'直连':'';
- document.getElementById('update-transfer-detail').textContent=[r.total||r.size?updateSize(transferred)+' / '+updateSize(r.total||r.size):'',route].filter(Boolean).join(' · ');
+ const incremental=r.mode==='delta'&&r.fullSize?'增量，完整包 '+updateSize(r.fullSize):'';
+ document.getElementById('update-transfer-detail').textContent=[Number.isFinite(total)?updateSize(transferred)+' / '+updateSize(total):'',incremental,route].filter(Boolean).join(' · ');
  downloadButton.hidden=r.status!=='available';downloadButton.disabled=false;
  installButton.hidden=r.status!=='downloaded';installButton.disabled=false;
  cancelUpdateButton.hidden=!['downloading','preparing'].includes(r.status);
  cancelUpdateButton.textContent=r.status==='preparing'?'取消准备':'取消下载';
- checkButton.textContent=r.status==='downloaded'?'↻　更新已就绪':r.status==='preparing'?'↻　正在准备新版':r.status==='downloading'?'↻　下载中 '+(r.percent||0)+'%':'↻　检查更新';
+ checkButton.textContent=r.status==='available'?'发现新版 v'+r.latest:r.status==='downloaded'?'更新已就绪':r.status==='preparing'?'正在准备新版':r.status==='downloading'?'下载中 '+(r.percent||0)+'%':'检查更新';
 }
 window.desktop?.onUpdate?.(renderUpdate);
 checkButton.addEventListener('click',async()=>{
@@ -89,14 +147,64 @@ let hasSycmBook=false,hasSycmResult=false;
 let hasTaobaoFolder=false,taobaoReady=false;
 let independentReminder=false;
 let soutuDirectory=false,soutuReady=false;
+let soutuStyles=[];
+let soutuPublishBlock='';
 let returnRateConfigured=false,hasReturnRateResult=false;
-let busy=false,hasBook=false,hasPrices=false,hasFillablePrices=false,hasReport=false,hasMonthlyBook=false,hasMonthlyPreview=false,hasMonthlyReport=false,canSaveMonthly=false,hasStockBook=false;
+let erpRules=null,erpRulesReady=false,erpSchedule=null,erpStopping=false;
+let busy=false,currentTask=null,localTool=null,hasBook=false,hasPrices=false,hasFillablePrices=false,hasReport=false,hasMonthlyBook=false,hasMonthlyPreview=false,hasMonthlyReport=false,canSaveMonthly=false,hasStockBook=false;
 const statusFor=tool=>document.getElementById(tool+'-progress');
-function refreshActions(){for(const b of document.querySelectorAll('[data-job]'))b.disabled=busy;refreshSoutuActions();document.getElementById('return-rate-start').disabled=busy||!returnRateConfigured;document.getElementById('return-rate-reveal').disabled=busy||!hasReturnRateResult;document.getElementById('taobao-reminders-enabled').disabled=busy||independentReminder;document.getElementById('sycm-start').disabled=busy||!hasSycmBook;document.getElementById('sycm-results').disabled=busy;document.getElementById('taobao-prepare').disabled=busy||!hasTaobaoFolder;document.getElementById('taobao-publish').disabled=busy||!taobaoReady;document.getElementById('price-query').disabled=busy||!hasBook;document.getElementById('price-save').disabled=busy||!hasFillablePrices;document.getElementById('price-export').disabled=busy||!hasPrices;document.getElementById('report-export').disabled=busy||!hasReport;document.getElementById('taobao-stock-start').disabled=busy||!hasStockBook;for(const [id,ready] of [['monthly-preview',hasMonthlyBook],['monthly-save',canSaveMonthly],['monthly-export',hasMonthlyPreview],['monthly-reports',hasMonthlyReport]])document.getElementById(id).disabled=busy||!ready;}
+function renderTaobaoTaskHint(locked){
+ const hint=document.getElementById('taobao-task-hint');
+ const action=currentTask?.action;
+ const name=projects.get(currentTask?.tool||localTool)?.name;
+ const label={
+  'erp-stock-rules-scheduled':'定时上传',
+  'taobao-reminders-scheduled':'定时巡检',
+ }[action]||document.getElementById(action)?.textContent.trim();
+ const waiting={
+  'taobao-choose':'正在等待选择视频目录。请完成或关闭目录选择窗口。',
+  'taobao-publish':'正在确认或提交发布，请查看工具箱弹窗或千牛窗口。',
+ }[action];
+ const message=locked?(waiting||`${name?'「'+name+'」':'工具箱'}正在执行${label?'「'+label+'」':'任务'}，完成后可继续。`):'';
+ if(hint.textContent!==message)hint.textContent=message;
+ hint.hidden=!locked;
+}
+function refreshActions(){
+ const locked=busy||Boolean(currentTask);
+ for(const button of document.querySelectorAll('[data-job]'))button.disabled=locked;
+ renderTaobaoTaskHint(locked);
+ refreshSoutuActions();
+ refreshErpRulesActions(locked);
+ for(const [id,ready] of [
+  ['return-rate-start',returnRateReady()],['return-rate-reveal',hasReturnRateResult],
+  ['taobao-reminders-enabled',!independentReminder],['sycm-start',hasSycmBook],['sycm-results',true],
+  ['taobao-prepare',hasTaobaoFolder],['taobao-publish',taobaoReady],
+  ['price-query',hasBook],['price-save',hasFillablePrices],['price-export',hasPrices],
+  ['report-export',hasReport],['taobao-stock-start',hasStockBook],['monthly-preview',hasMonthlyBook],
+  ['monthly-save',canSaveMonthly],['monthly-export',hasMonthlyPreview],['monthly-reports',hasMonthlyReport],
+ ])document.getElementById(id).disabled=locked||!ready;
+}
 async function call(action,...args){if(!window.desktop?.business)throw Error('请在新版桌面程序中使用此功能');const r=await window.desktop.business(action,...args);if(!r.ok)throw Error(r.error);return r.data;}
-async function run(tool,fn){if(busy)return;busy=true;refreshActions();try{await fn();}catch(e){statusFor(tool).textContent=e.message;}finally{busy=false;refreshActions();}}
+async function run(tool,fn){
+ if(busy||currentTask)return;
+ busy=true;
+ localTool=tool;
+ diagnostics.setJob(currentTask||{tool});
+ refreshActions();
+ try{await fn();}
+ catch(error){statusFor(tool).textContent=error.message;}
+ finally{
+  busy=false;
+  localTool=null;
+  renderTask(currentTask);
+  syncTaskState();
+ }
+}
 function table(target,headers,rows,totals){const root=document.getElementById(target);root.replaceChildren();const t=document.createElement('table'),head=document.createElement('thead'),tr=document.createElement('tr');headers.forEach(x=>{const th=document.createElement('th');th.textContent=x;tr.append(th);});head.append(tr);t.append(head);const body=document.createElement('tbody');for(const row of rows){const r=document.createElement('tr');for(const value of row){const cell=document.createElement('td');cell.textContent=value??'';r.append(cell);}body.append(r);}t.append(body);if(totals){const foot=document.createElement('tfoot'),r=document.createElement('tr');totals.forEach((value,i)=>{const cell=document.createElement(i===0?'th':'td');if(i===0)cell.scope='row';cell.textContent=value;r.append(cell);});foot.append(r);t.append(foot);}root.append(t);}
 window.desktop?.onProgress(({ tool, message, batch }) => {
+  if(tool==='erp-stock-rules'&&batch?.schedule){renderErpSchedule(batch.schedule);return;}
+  if(tool==='erp-stock-rules'&&batch?.ruleBatch)renderErpRuleProgress(batch.ruleBatch);
+  diagnostics?.setProgress(tool,message);
   if (tool === 'return-rate' && batch) renderReturnRateProgress(batch);
   if (tool === 'taobao-soutu' && batch) renderSoutuBatch(batch, message);
   else if (tool !== 'taobao-soutu' || soutuField('batch').hidden) statusFor(tool).textContent = message;
@@ -107,7 +215,7 @@ window.desktop?.onProgress(({ tool, message, batch }) => {
     log.scrollTop = log.scrollHeight;
   }
 });
-for(const button of document.querySelectorAll('[data-login]'))button.addEventListener('click',async()=>{const tool=button.dataset.login;try{await call('login',tool);statusFor(tool).textContent='请在登录窗口完成登录，返回后点击查询。';}catch(e){statusFor(tool).textContent=e.message;}});
+for(const button of document.querySelectorAll('[data-login]'))button.addEventListener('click',async()=>{const tool=button.dataset.login;try{await call('login',tool);statusFor(tool).textContent='请在登录窗口完成登录，返回后点击查询。';}catch(e){statusFor(tool).textContent=e.message;}finally{}});
 document.getElementById('choose').addEventListener('click',()=>run('price',async()=>{const b=await call('choose');if(!b)return;hasBook=true;hasPrices=false;hasFillablePrices=false;document.getElementById('book').textContent=`${b.name} · ${b.sheet} · ${b.rows} 行`;document.getElementById('price-results').replaceChildren();statusFor('price').textContent=`文件已读取：待补价格 ${b.pending} 行，已有内容或公式 ${b.skipped} 行将跳过。`;}));
 document.getElementById('price-query').addEventListener('click',()=>run('price',async()=>{hasPrices=false;hasFillablePrices=false;document.getElementById('price-results').replaceChildren();statusFor('price').textContent='开始查询空白价格…';const rows=await call('price-query');hasPrices=true;table('price-results',['行','货号','商品名称','原价格','淘宝价格','状态','说明'],rows.map(r=>[r.row,r.code,r.name,r.original,r.price,r.status,r.reason]));const n=rows.filter(r=>r.status==='待填入').length,skipped=rows.filter(r=>['已有价格','公式保留'].includes(r.status)).length;hasFillablePrices=n>0;statusFor('price').textContent=`核对完成：跳过 ${skipped} 行，${n} 行可补价格，${rows.length-skipped-n} 行待核对。${n?'请核对结果后确认填入。':''}`;}));
 document.getElementById('price-save').addEventListener('click',()=>run('price',async()=>{const r=await call('price-save');if(r){hasPrices=false;hasFillablePrices=false;statusFor('price').textContent=`已填入 ${r.count} 行空白价格并回读验证。备份：${r.backup}`;document.getElementById('price-results').replaceChildren();}}));
@@ -123,6 +231,186 @@ statusFor('report').textContent=`${r.shops} 家店铺、${r.monthly.length} 个�
 refreshActions();
 
 const returnRateField = name => document.getElementById(`return-rate-${name}`);
+
+function erpRuleField(name){return document.getElementById('erp-stock-rules-'+name);}
+function renderErpRuleProgress({action,total,done,phase}){
+ const bar=erpRuleField('batch-bar');
+ bar.max=total;
+ bar.value=done;
+ erpRuleField('batch-label').textContent=action==='preview'?'预检进度':'上传进度';
+ erpRuleField('batch-count').textContent=`${action==='preview'?'已核对':'快麦已受理'} ${done} / ${total} 条`;
+ erpRuleField('batch').dataset.phase=phase;
+ erpRuleField('batch').hidden=false;
+ erpRuleField('retry-cancel').hidden=phase!=='waiting';
+}
+function checkedErpRules(){
+ return [...erpRuleField('table').querySelectorAll('input:checked')].map(input=>Number(input.value));
+}
+function filterErpRules(){
+ const filter=erpRuleField('filter');
+ filter.hidden=!erpRules?.length;
+ if(filter.hidden)return;
+ const query=erpRuleField('search').value.trim().normalize('NFKC').toLowerCase();
+ let matches=0,selected=0,hiddenSelected=0;
+ const rows=erpRuleField('table').querySelectorAll('tbody tr');
+ for(const [index,rule] of erpRules.entries()){
+  const row=rows[index];
+  const match=String(rule.number)===query||rule.name.normalize('NFKC').toLowerCase().includes(query);
+  row.hidden=!match;
+  if(match)matches++;
+  if(row.querySelector('input').checked){
+   selected++;
+   if(!match)hiddenSelected++;
+  }
+ }
+ const prefix=matches?'显示 '+matches+' / '+erpRules.length+' 条':'没有匹配的规则';
+ erpRuleField('count').textContent=prefix+' · 已选 '+selected+' 条'+(hiddenSelected?'（其中 '+hiddenSelected+' 条在筛选外）':'');
+}
+function refreshErpRulesActions(locked){
+ const count=checkedErpRules().length;
+ const timing=erpRuleField('schedule-count');
+ const unit=erpRuleField('schedule-unit').value;
+ const validInterval=timing.value!==''&&timing.validity.valid;
+ const waiting=erpSchedule?.state==='pending';
+ erpRuleField('preview').disabled=locked||!erpRulesReady||!count;
+ erpRuleField('upload').disabled=locked||!erpRulesReady||!count;
+ erpRuleField('upload').textContent=count?`上传所选库存（${count} 条）`:'上传所选库存';
+ erpRuleField('reveal').disabled=locked||!erpRules;
+ erpRuleField('schedule-save').disabled=locked||!erpRulesReady||!count||!validInterval;
+ erpRuleField('schedule-interval').disabled=locked||!waiting||!validInterval||
+  (Number(timing.value)===erpSchedule.count&&unit===erpSchedule.unit);
+ erpRuleField('schedule-cancel').disabled=erpStopping||!['pending','running'].includes(erpSchedule?.state);
+ for(const input of erpRuleField('table').querySelectorAll('input')){
+  input.disabled=locked||!erpRulesReady||input.dataset.manual!=='启用';
+ }
+}
+function renderErpSchedule(schedule){
+ const previous=erpSchedule;
+ erpSchedule=schedule;
+ const status=erpRuleField('schedule-status');
+ const list=erpRuleField('schedule-rules');
+ status.hidden=!schedule;
+ list.replaceChildren();
+ list.hidden=!schedule?.rules?.length;
+ const waiting=schedule?.state==='pending';
+ erpRuleField('schedule-cancel').hidden=!['pending','running'].includes(schedule?.state);
+ erpRuleField('schedule-interval').hidden=!waiting;
+ erpRuleField('schedule-save').textContent=waiting?'替换循环规则':'启用循环上传';
+ if(schedule){
+  if(schedule.count&&(schedule.count!==previous?.count||schedule.unit!==previous?.unit)){
+   erpRuleField('schedule-count').value=String(schedule.count);
+   erpRuleField('schedule-unit').value=schedule.unit;
+  }
+  const unit={seconds:'秒',minutes:'分钟',hours:'小时'}[schedule.unit];
+  const state={pending:'等待下一轮',running:'执行中',stopping:'即将停止',review:'请核对结果',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
+  const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
+   day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+  const next=waiting?'下次北京时间 '+clock.format(schedule.nextAt):'';
+  const round=schedule.round&&!waiting?`第 ${schedule.round.number} 轮`:'';
+  const resultLabel=schedule.resultRound?`下方结果为第 ${schedule.resultRound.number} 轮（${clock.format(schedule.resultRound.finishedAt)}）`
+   :schedule.results?.length?'下方为旧版保存的结果（未记录轮次和时间）':'';
+  status.textContent=[schedule.count&&`间隔 ${schedule.count} ${unit}`,state,round,next,schedule.message,resultLabel].filter(Boolean).join(' · ');
+  const results=new Map((schedule.results||[]).map(row=>[row.number,row.status]));
+  for(const rule of schedule.rules||[]){
+   const row=document.createElement('li');
+   row.textContent=[`${rule.name}（优先级 ${rule.priority} · ${rule.created_at}）`,results.get(rule.number)].filter(Boolean).join(' · ');
+   list.append(row);
+  }
+ }
+ refreshActions();
+}
+async function loadErpSchedule(){
+ try{renderErpSchedule(await call('erp-stock-rules-schedule-status'));}
+ catch(error){erpRuleField('schedule-status').hidden=false;erpRuleField('schedule-status').textContent=error.message;}
+}
+function renderErpRules(numbers=erpRules.filter(rule=>rule.selected).map(rule=>rule.number)){
+ const selected=new Set(numbers);
+ table('erp-stock-rules-table',['选择','编号','规则名称','优先级','手动上传','生效','创建时间','本批结果'],
+  erpRules.map(rule=>['',rule.number,rule.name,rule.priority,rule.manual_status,rule.effective_status,rule.created_at,rule.result]));
+ const rows=erpRuleField('table').querySelectorAll('tbody tr');
+ for(const [index,rule] of erpRules.entries()){
+  const input=document.createElement('input');
+  input.type='checkbox';
+  input.value=rule.number;
+  input.checked=selected.has(rule.number);
+  input.dataset.manual=rule.manual_status;
+  input.setAttribute('aria-label',`选择 ${rule.name}，优先级 ${rule.priority}`);
+  rows[index].firstElementChild.append(input);
+ }
+}
+erpRuleField('search').addEventListener('input',filterErpRules);
+erpRuleField('table').addEventListener('change',()=>{
+ filterErpRules();
+ refreshActions();
+ if(erpRulesReady)call('erp-stock-rules-selection-save',checkedErpRules()).catch(error=>{
+  erpRuleField('progress').textContent='本次勾选未能保存。'+error.message;
+ });
+});
+erpRuleField('list').addEventListener('click',()=>run('erp-stock-rules',async()=>{
+ erpRules=null;erpRulesReady=false;
+ erpRuleField('batch').hidden=true;
+ erpRuleField('table').replaceChildren();
+ erpRuleField('search').value='';
+ filterErpRules();
+ erpRuleField('progress').textContent='正在读取规则…';
+ erpRules=await call('erp-stock-rules-list');
+ erpRulesReady=erpRules.length>0;
+ renderErpRules();
+ filterErpRules();
+ erpRuleField('progress').textContent=`共 ${erpRules.length} 条规则。`;
+}));
+for(const action of ['preview','upload']){
+ erpRuleField(action).addEventListener('click',()=>{
+  const numbers=checkedErpRules();
+  if(!erpRulesReady||!numbers.length)return;
+  run('erp-stock-rules',async()=>{
+   let result;
+   try{result=await call('erp-stock-rules-'+action,numbers);}
+   catch(error){if(action==='upload')erpRulesReady=false;throw error;}
+   if(!result){erpRuleField('progress').textContent='已取消提交。';return;}
+   const erpRulesSubmitted=action==='upload';
+   if(erpRulesSubmitted)erpRulesReady=false;
+   const statuses=new Map(result.rows.map(item=>[item.number,item.status]));
+   for(const rule of erpRules)rule.result=statuses.get(rule.number)||'';
+   renderErpRules(numbers);
+   filterErpRules();
+   erpRuleField('progress').textContent=result.complete
+    ? action==='upload'?`快麦已受理 ${result.rows.length} 条规则。`:`已预览 ${result.rows.length} 条规则，确认框均已取消。`
+    : `本批已停止。${result.error||'请查看各规则结果。'}${erpRulesSubmitted&&!result.cancelled?' 补传时请核对本批结果，只选择需要补传的规则。':''}`;
+  });
+ });
+}
+erpRuleField('reveal').addEventListener('click',()=>run('erp-stock-rules',()=>call('erp-stock-rules-reveal')));
+erpRuleField('retry-cancel').addEventListener('click',async event=>{
+ const button=event.currentTarget;
+ button.disabled=true;
+ try{await call('erp-stock-rules-retry-cancel');}
+ catch(error){erpRuleField('progress').textContent=error.message;}
+ finally{button.disabled=false;}
+});
+erpRuleField('schedule-count').addEventListener('input',refreshActions);
+erpRuleField('schedule-unit').addEventListener('change',refreshActions);
+erpRuleField('schedule-save').addEventListener('click',()=>{
+ const numbers=checkedErpRules();
+ const count=erpRuleField('schedule-count').value;
+ const unit=erpRuleField('schedule-unit').value;
+ run('erp-stock-rules',async()=>{
+  const schedule=await call('erp-stock-rules-schedule-save',numbers,count,unit);
+  if(schedule)renderErpSchedule(schedule);
+ });
+});
+erpRuleField('schedule-interval').addEventListener('click',()=>run('erp-stock-rules',async()=>{
+ const schedule=await call('erp-stock-rules-schedule-interval',erpRuleField('schedule-count').value,erpRuleField('schedule-unit').value);
+ renderErpSchedule(schedule);
+}));
+erpRuleField('schedule-cancel').addEventListener('click',async()=>{
+ if(erpStopping)return;
+ erpStopping=true;
+ refreshActions();
+ try{renderErpSchedule(await call('erp-stock-rules-schedule-cancel'));}
+ catch(error){erpRuleField('schedule-status').textContent=error.message;}
+ finally{erpStopping=false;refreshActions();}
+});
 const paidMonthParts = new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit'})
   .formatToParts(new Date());
 const paidYear = Number(paidMonthParts.find(part => part.type === 'year').value);
@@ -131,8 +419,18 @@ const lastPaidMonth = `${paidMonth===1 ? paidYear-1 : paidYear}-${String(paidMon
 returnRateField('month').value = lastPaidMonth;
 returnRateField('month').max = lastPaidMonth;
 
+function returnRateReady() {
+  return returnRateConfigured && /^\d{1,20}$/.test(returnRateField('company').value.trim());
+}
+returnRateField('company').addEventListener('input',refreshActions);
+
 function renderReturnRateConfig(state) {
   returnRateConfigured = state.configured;
+  if (state.fixedExcludedCodes?.length) {
+    const fixed = returnRateField('fixed-exclusions');
+    fixed.textContent = '每月固定排除：' + state.fixedExcludedCodes.join('、');
+    fixed.hidden = false;
+  }
   returnRateField('config').textContent = state.source || '请导入快麦开放平台 JSON 配置。';
   if (state.companyId && !returnRateField('company').value) returnRateField('company').value = state.companyId;
   if (!state.configured || !returnRateField('company').value) returnRateField('settings').open = true;
@@ -239,7 +537,9 @@ for(const action of ['settings','save-key','login','choose','prepare','publish',
   const failedRows=(r.summary?.failures||[]).map(x=>['跳过',x.file,x.error||'',x.stage||'', '', '']);
   table('taobao-results',['状态','视频','文案 / 原因','关联商品 / 阶段','商品 ID','话题'],[...successRows,...failedRows]);
   const summary=r.summary||{success:(r.choices||[]).length,failed:failedRows.length};
-  statusFor('taobao').textContent=`处理完成：成功 ${summary.success}，跳过 ${summary.failed} 条。${r.status==='ready'?'请核对成功项后确认发布。':'没有可发布的视频。'}`;taobaoReady=r.status==='ready';return;
+  const next=r.status==='ready'?'请核对成功项后确认发布。'
+   :r.status==='blocked'?'千牛页面的批次状态未通过核验，请核对页面后重试。':'没有可发布的视频。';
+  statusFor('taobao').textContent=`处理完成：成功 ${summary.success}，跳过 ${summary.failed} 条。${next}`;taobaoReady=r.status==='ready';return;
  }
  if(action==='publish'){
   try{const r=await call('taobao-publish');if(r){taobaoReady=false;statusFor('taobao').textContent=r.message;}}catch(e){taobaoReady=false;throw e;}return;
@@ -290,6 +590,32 @@ function soutuField(name) {
   return document.getElementById('taobao-soutu-' + name);
 }
 
+function renderSoutuModel({ hasKey }) {
+  soutuField('model-status').textContent = hasKey ? 'DeepSeek 密钥已配置。' : '尚未配置 DeepSeek 密钥。';
+}
+
+async function loadSoutuModel() {
+  try {
+    renderSoutuModel(await call('taobao-settings'));
+  } catch (error) {
+    soutuField('model-status').textContent = error.message;
+  }
+}
+
+soutuField('model-form').addEventListener('submit', event => {
+  event.preventDefault();
+  void run('taobao-soutu', async () => {
+    const key = soutuField('model-key');
+    try {
+      renderSoutuModel(await call('taobao-save-key', key.value));
+    } catch (error) {
+      soutuField('model-status').textContent = error.message;
+    } finally {
+      key.value = '';
+    }
+  });
+});
+
 let soutuBatchTimer;
 let soutuBatchStarted;
 
@@ -335,57 +661,116 @@ function renderSoutuBatch({ operation, count, total, stage, rows }, message) {
 }
 
 function updateSoutuRows(results) {
-  const byKey = new Map(results.map(row => [row.key, row]));
-  for (const row of soutuField('rows').rows) {
-    const info = byKey.get(row.dataset.key);
-    if (info) row.lastElementChild.textContent = [info.status, info.itemId, info.title, info.error].filter(Boolean).join(' · ');
+  const byKey = new Map(results.map(result => [result.key, result]));
+  for (const { groups, status } of soutuStyles) {
+    if (!groups.some(group => byKey.has(group.key))) continue;
+    for (const group of groups) {
+      if (byKey.has(group.key)) group.result = byKey.get(group.key);
+    }
+    if (groups.length === 1) {
+      status.textContent = soutuGroupStatus(groups[0]);
+      continue;
+    }
+    const checked = groups.filter(group => group.result?.itemId).length;
+    const summary = document.createElement('summary');
+    summary.textContent = groups.some(group => group.result?.status === '核对中')
+      ? `核对中 · ${checked} / ${groups.length} 组`
+      : `已核对 ${checked} / ${groups.length} 组`;
+    const details = document.createElement('details');
+    details.open = Boolean(status.firstElementChild?.open);
+    details.append(summary);
+    for (const group of groups) {
+      const line = document.createElement('div');
+      line.textContent = `${group.label} · ${soutuGroupStatus(group)}`;
+      details.append(line);
+    }
+    status.replaceChildren(details);
   }
 }
 
+function soutuGroupStatus({ key, label, issue, result }) {
+  if (!result) return issue || '待核对';
+  return [result.status, result.itemId, result.title, result.matchReason, result.error?.replaceAll(key, label)]
+    .filter(Boolean).join(' · ');
+}
+
 function refreshSoutuActions() {
-  const choices = [...soutuField('rows').querySelectorAll('input[type="checkbox"]')];
-  const valid = choices.filter(input => input.closest('tr').dataset.valid === 'true');
-  const count = valid.filter(input => input.checked).length;
-  choices.forEach(input => { input.disabled = busy || input.closest('tr').dataset.valid !== 'true'; });
+  const locked = busy || Boolean(currentTask);
+  const valid = soutuStyles.filter(({ groups }) => groups.some(group => !group.issue));
+  const count = valid.filter(({ selected }) => selected.checked).length;
+  for (const { groups, selected } of soutuStyles) {
+    selected.disabled = locked || groups.every(group => group.issue);
+  }
   const all = soutuField('all');
-  all.disabled = busy || !valid.length;
+  all.disabled = locked || !valid.length;
   all.checked = Boolean(valid.length && count === valid.length);
   all.indeterminate = count > 0 && count < valid.length;
-  soutuField('scan').disabled = busy || !soutuDirectory;
-  soutuField('plan').disabled = busy || !count;
-  soutuField('publish').disabled = busy || !soutuReady;
-  soutuField('archive').disabled = busy || !soutuDirectory;
+  soutuField('scan').disabled = locked || !soutuDirectory;
+  soutuField('plan').disabled = locked || !count;
+  const publish = soutuField('publish');
+  publish.disabled = locked || !soutuReady;
+  const hint = soutuField('publish-hint');
+  hint.hidden = !soutuDirectory || !publish.disabled;
+  hint.textContent = locked ? '任务执行中，完成后可继续。' :
+    soutuPublishBlock || (count ? '请先核对所选商品。' : '勾选待办款式并核对通过后即可发布。');
+  soutuField('archive').disabled = locked || !soutuDirectory;
 }
 
 function renderSoutuFolder(result) {
   if (!result) return;
   soutuDirectory = true;
   soutuReady = false;
+  soutuPublishBlock = '';
   const rows = soutuField('rows');
   rows.replaceChildren();
-  const styles = new Set();
-  for (const { key, count, issue, color } of result.rows) {
-    styles.add(key.split('/')[0]);
+  const styles = Map.groupBy(result.rows, ({ key }) => key.split('/')[0]);
+  soutuStyles = [];
+  for (const [name, incoming] of styles) {
     const row = document.createElement('tr');
-    row.dataset.key = key;
-    row.dataset.valid = String(!issue);
     const selected = document.createElement('input');
     selected.type = 'checkbox';
     selected.dataset.job = '';
-    selected.setAttribute('aria-label', '选择 ' + key);
-    const item = document.createElement('input');
-    item.type = 'text';
-    item.inputMode = 'numeric';
-    item.maxLength = 20;
-    item.placeholder = '自动匹配';
-    item.dataset.job = '';
-    item.setAttribute('aria-label', key + ' 的商品 ID');
-    for (const value of [selected, color ? `${key} · ${color}` : key, count, item, issue || '待核对']) {
+    selected.setAttribute('aria-label', '选择 ' + name);
+    const groups = incoming.map((group, index) => {
+      const label = `第 ${index + 1} 组${group.color ? `（${group.color}）` : ''}`;
+      const item = document.createElement('input');
+      item.type = 'text';
+      item.inputMode = 'numeric';
+      item.maxLength = 20;
+      item.placeholder = '自动匹配';
+      item.dataset.job = '';
+      item.setAttribute('aria-label', `${name}${incoming.length > 1 ? ' ' + label : ''} 的商品 ID`);
+      return { ...group, label, item };
+    });
+    const ids = document.createElement('div');
+    const valid = groups.filter(group => !group.issue);
+    if (groups.length === 1 && valid.length) {
+      ids.append(valid[0].item);
+    } else if (valid.length) {
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = '按组指定';
+      details.append(summary);
+      for (const group of valid) {
+        const label = document.createElement('label');
+        label.className = 'soutu-group-id';
+        label.append(group.label, group.item);
+        details.append(label);
+      }
+      ids.append(details);
+    }
+    const status = document.createElement('div');
+    const invalid = groups.length - valid.length;
+    status.textContent = groups.length === 1 ? soutuGroupStatus(groups[0])
+      : invalid ? `${invalid} 组图片数量不符（每组须有 3–9 张）` : '待核对';
+    const count = groups.reduce((total, group) => total + group.count, 0);
+    for (const value of [selected, name, groups.length, count, ids, status]) {
       const cell = document.createElement('td');
       if (value instanceof HTMLElement) cell.append(value);
       else cell.textContent = value;
       row.append(cell);
     }
+    soutuStyles.push({ groups, selected, status });
     rows.append(row);
   }
   soutuField('selection').hidden = !result.rows.length;
@@ -399,16 +784,19 @@ function renderSoutuHistory(records) {
   ]));
 }
 
+function invalidateSoutuReview() {
+  if (soutuReady) soutuPublishBlock = '勾选或商品 ID 已更改，请重新核对所选商品。';
+  soutuReady = false;
+  refreshActions();
+}
+
 soutuField('all').addEventListener('change', event => {
-  const rows = soutuField('rows').querySelectorAll('tr[data-valid="true"] input[type="checkbox"]');
-  rows.forEach(input => { input.checked = event.target.checked; });
-  soutuReady = false;
-  refreshActions();
+  for (const { selected, groups } of soutuStyles) {
+    selected.checked = event.target.checked && groups.some(group => !group.issue);
+  }
+  invalidateSoutuReview();
 });
-soutuField('rows').addEventListener('input', () => {
-  soutuReady = false;
-  refreshActions();
-});
+soutuField('rows').addEventListener('input', invalidateSoutuReview);
 
 for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', 'resolve', 'archive']) {
   soutuField(action).addEventListener('click', () => run('taobao-soutu', async () => {
@@ -418,26 +806,30 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
       if (result) {
         renderSoutuFolder(result);
         soutuField('batch').hidden = true;
-        status.textContent = result.rows.length ? '请选择本批分组，再核对商品。' : '当前目录没有待办素材。';
+        status.textContent = result.rows.length ? '请选择本批款式，再核对商品。' : '当前目录没有待办素材。';
       }
       return;
     }
     if (action === 'plan') {
       soutuReady = false;
-      const rows = [...soutuField('rows').rows];
-      const selected = rows.filter(row => row.querySelector('input[type="checkbox"]').checked).map(row => ({
-        key: row.dataset.key, itemId: row.querySelector('input[type="text"]').value.trim(),
-      }));
+      soutuPublishBlock = '';
+      const selected = soutuStyles.filter(style => style.selected.checked).flatMap(({ groups }) =>
+        groups.filter(group => !group.issue).map(({ key, item }) => ({ key, itemId: item.value.trim() })));
       status.textContent = '正在核对所选商品…';
       let result;
       try {
         result = await call('taobao-soutu-plan', selected);
       } catch (error) {
+        soutuPublishBlock = error.message;
         if (soutuField('batch-detail').textContent === error.message) return;
         throw error;
       }
       updateSoutuRows(result.rows);
       soutuReady = result.ready;
+      if (!soutuReady) {
+        soutuPublishBlock = result.pending ? '有发布结果待确认，请先点「核对待确认记录」。'
+          : '本批暂无核对通过的组，请查看各组原因后重试或填写已核实的商品 ID。';
+      }
       return;
     }
     if (action === 'publish') {
@@ -451,6 +843,7 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
         }
       } catch (error) {
         soutuReady = false;
+        soutuPublishBlock = error.message;
         try { renderSoutuHistory(await call('taobao-soutu-history')); } catch {}
         if (soutuField('batch-detail').textContent === error.message) return;
         throw error;
@@ -461,7 +854,8 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
     if (action === 'history') renderSoutuHistory(result);
     else status.textContent = result.message;
     if (action === 'resolve') {
-      soutuReady = false;
+      invalidateSoutuReview();
+      soutuPublishBlock = result.message;
       renderSoutuHistory(await call('taobao-soutu-history'));
     }
   }));
@@ -472,7 +866,7 @@ function renderReminders(state) {
  independentReminder = state.nativeAgent;
  reminderField('at').value = state.at;
  reminderField('enabled').checked = state.enabled;
- reminderField('enabled').disabled = busy || independentReminder;
+ reminderField('enabled').disabled = busy || Boolean(currentTask) || independentReminder;
  reminderField('recipient').value = state.recipient;
  reminderField('webhook').placeholder = state.hasWebhook ? '已配置，留空沿用' : '仅加密保存在本机';
  for (const field of ['webhook','enabled']) reminderField(field).closest('label').hidden = state.nativeAgent;
@@ -483,6 +877,7 @@ function renderReminders(state) {
   state.nativeAgent ? `独立巡检时间 ${state.at}` : state.enabled ? `工具箱每天 ${state.at} 巡检` : '工具箱定时未启用',
  ].filter(Boolean).join(' · ');
  statusFor('taobao-reminders').textContent = state.message || '';
+ refreshActions();
 }
 function loadReminders() {
  return call('taobao-reminders-status').then(renderReminders).catch(error => {
@@ -517,6 +912,53 @@ reminderField('run-now').addEventListener('click', () => run('taobao-reminders',
  reminderField('result').textContent = state.message;
  reminderField('result').hidden = false;
 }));
+
+let openToolName=null,refreshPending=false;
+function refreshToolWhenIdle(){
+ if(!refreshPending||busy||currentTask)return;
+ refreshPending=false;
+ if(openToolName==='taobao-reminders')loadReminders();
+ if(openToolName==='return-rate')loadReturnRateConfig();
+ if(openToolName==='taobao-soutu')loadSoutuModel();
+ if(openToolName==='erp-stock-rules')loadErpSchedule();
+}
+const diagnostics=setupDiagnostics({tools:projects,request:call,toast(message){
+ const target=document.getElementById('toast');
+ clearTimeout(toastTimeout);target.textContent=message;target.hidden=false;
+ toastTimeout=setTimeout(()=>{target.hidden=true;},2500);
+}});
+let toastTimeout;
+let taskStateRevision=0,taskStateCheck=null;
+function renderTask(task){
+ currentTask=task;
+ diagnostics.setJob(task||(localTool?{tool:localTool}:null));
+ refreshActions();
+ refreshToolWhenIdle();
+}
+function syncTaskState(){
+ if(!window.desktop?.business)return;
+ const revision=++taskStateRevision;
+ const check=call('task-state').then(task=>{
+  // An older snapshot must not overwrite a newer task event or snapshot.
+  if(revision===taskStateRevision)renderTask(task);
+ }).catch(()=>{}).finally(()=>{
+  if(taskStateCheck===check)taskStateCheck=null;
+ });
+ taskStateCheck=check;
+}
+window.desktop?.onBusy?.(task=>{
+ taskStateRevision++;
+ renderTask(task);
+});
+if(window.desktop?.business){
+ window.addEventListener('focus',syncTaskState);
+ setInterval(()=>{
+  // Recover if the last notification belonged to a background task that has ended.
+  if(currentTask&&!busy&&!taskStateCheck)syncTaskState();
+ },2000);
+ syncTaskState();
+}
+window.desktop?.updateState?.().then(renderUpdate).catch(()=>{});
 
 // Report readiness after all page handlers are registered and the controls have been painted.
 requestAnimationFrame(()=>requestAnimationFrame(()=>{
