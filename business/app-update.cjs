@@ -7,10 +7,31 @@ const crypto=require('node:crypto');
 const {pipeline}=require('node:stream/promises');
 const {Transform}=require('node:stream');
 const {spawn}=require('node:child_process');
-const {prepareHot,assertPrepared,launchHot}=require('./hot-update.cjs');
+const {prepareHot,prepareDelta,currentRoot,assertPrepared,launchHot}=require('./hot-update.cjs');
+const delta=require('./delta-update.cjs');
 const {setTimeout:delay}=require('node:timers/promises');
 const {fetchManifest,evaluateManifest,newer}=require('../updater.cjs');
 const REPO='/xyq20/ZSZ-Tools/releases/download/';
+const mb=bytes=>(bytes/1024/1024).toFixed(1)+' MB';
+const sha256=data=>crypto.createHash('sha256').update(data).digest('hex');
+const newToken=()=>crypto.randomBytes(16).toString('hex');
+const FULL_FILE={'mac-hot':'installer.dmg','windows-hot':'payload.zip','windows-full':'installer.exe'};
+const UPDATE_DIRECTORY=/^\d+\.\d+\.\d+-(?:darwin|win32)-(?:x64|arm64)$/;
+// 磁盘空间、文件大小限制或写入权限不足时，完整安装包也会因同样原因失败，直接提示，不改为下载完整包。
+const ENVIRONMENT_ERRORS=new Set(['ENOSPC','EDQUOT','EFBIG','EROFS','EACCES','EPERM']);
+// 增量清单不完整时只停用增量方式，仍可使用已校验的完整安装包。
+function deltaAsset(release,version,platform,arch){
+ try{
+  const name=delta.deltaName(version,platform,arch,'json');
+  const matches=release.assets.filter(a=>a.name===name);
+  if(matches.length!==1)return null;
+  const asset=matches[0];
+  if(!Number.isSafeInteger(asset.size)||asset.size<=0||asset.size>32*1024**2||!/^sha256:[a-f0-9]{64}$/.test(asset.digest||''))return null;
+  const url=allowedURL(asset.browser_download_url,true);
+  if(decodeURIComponent(url.pathname)!==REPO+release.tag_name+'/'+name||url.search||url.hash)return null;
+  return {download:url.href,size:asset.size,sha256:asset.digest.slice(7)};
+ }catch{return null;}
+}
 function validateAsset(release,current,platform,arch){
  const result=evaluateManifest(release,current,platform,arch);
  if(result.status!=='available')return result;
@@ -25,7 +46,7 @@ function validateAsset(release,current,platform,arch){
  if(!asset||!Number.isSafeInteger(asset.size)||asset.size<=0||asset.size>2*1024**3||!/^sha256:[a-f0-9]{64}$/.test(asset.digest||''))throw Error('新版安装包缺少完整性校验信息，请稍后重试');
  const url=allowedURL(asset.browser_download_url,true);
  if(decodeURIComponent(url.pathname)!==REPO+release.tag_name+'/'+asset.name||url.search||url.hash)throw Error('安装包版本与发布记录不一致');
- return {...result,download:url.href,kind,size:asset.size,sha256:asset.digest.slice(7)};
+ return {...result,download:url.href,kind,size:asset.size,sha256:asset.digest.slice(7),delta:kind==='windows-full'?null:deltaAsset(release,result.latest,platform,arch)};
 }
 function allowedURL(value,initial=false){
  const u=new URL(value);
@@ -33,19 +54,25 @@ function allowedURL(value,initial=false){
  if(initial?u.hostname!=='github.com'||!u.pathname.startsWith(REPO):!['github.com','release-assets.githubusercontent.com','objects.githubusercontent.com'].includes(u.hostname))throw Error('更新下载跳转地址不受信任');
  return u;
 }
-function response(url,signal,redirects=0){
+function response(url,signal,redirects=0,range=null){
  return new Promise((resolve,reject)=>{
   const u=allowedURL(url,redirects===0);
-  const req=https.get(u,{signal,headers:{'User-Agent':'ZSZ-Tools-Updater','Accept':'application/octet-stream'}},res=>{
+  const headers={'User-Agent':'ZSZ-Tools-Updater','Accept':'application/octet-stream'};
+  if(range)headers.Range=`bytes=${range[0]}-${range[1]}`;
+  const req=https.get(u,{signal,headers},res=>{
    if([301,302,303,307,308].includes(res.statusCode)){
     res.resume();if(redirects>=5||!res.headers.location)return reject(Error('更新下载跳转次数异常'));
-    response(new URL(res.headers.location,u).href,signal,redirects+1).then(resolve,reject);return;
+    response(new URL(res.headers.location,u).href,signal,redirects+1,range).then(resolve,reject);return;
    }
-   if(res.statusCode!==200){res.resume();return reject(Error('下载失败：HTTP '+res.statusCode));}
+   if(range){
+    const served=/^bytes (\d+)-(\d+)\//.exec(res.headers['content-range']||'');
+    if(res.statusCode!==206||!served||Number(served[1])!==range[0]||Number(served[2])!==range[1]){res.resume();return reject(Error('增量下载失败：HTTP '+res.statusCode));}
+   }else if(res.statusCode!==200){res.resume();return reject(Error('下载失败：HTTP '+res.statusCode));}
    resolve(res);
   });req.setTimeout(30000,()=>req.destroy(Error('下载超时，请重试')));req.on('error',reject);
  });
 }
+const rangeResponse=(url,start,end,signal)=>response(url,signal,0,[start,end]);
 async function downloadFile(info,file,{signal,onProgress=()=>{},getResponse=response}={}){
  const partial=file+'.part';await fs.rm(partial,{force:true});
  try{
@@ -120,7 +147,8 @@ async function removePending(file,token) {
 
 function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.platform,arch=process.arch,
  fetchRelease=fetchManifest,getNetworkRoute=async()=>null,downloader=downloadFile,prepare=prepareHot,
- validatePrepared=assertPrepared,launch=launchHot,launchFull=launchHelper}) {
+ validatePrepared=assertPrepared,launch=launchHot,launchFull=launchHelper,
+ getRange=rangeResponse,prepareFromDelta=prepareDelta,locate=currentRoot}) {
  const root=path.join(app.getPath('userData'),'updates');
  const pending=path.join(root,'pending.json');
  let state={status:'idle',current:app.getVersion()},info,file,directory,prepared,token,operation,controller;
@@ -129,7 +157,62 @@ function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.
  const emit=(patch,origin)=>{state={...state,...patch};record(state,origin);notify({...state});return {...state};};
  const run=fn=>{if(operation)return operation;operation=fn().finally(()=>{operation=null;});return operation;};
  async function discard(){
-  if(prepared){await fs.rm(prepared.staged,{recursive:true,force:true,maxRetries:4,retryDelay:100});prepared=null;}
+  if(prepared){await delta.removeTree(prepared.staged);prepared=null;}
+ }
+ // 增量缓存只留给当前可更新的新版：新版装好或出现更高版本后，旧缓存在检查更新时清理。
+ async function pruneDeltaCaches(keep){
+  const entries=await fs.readdir(root,{withFileTypes:true}).catch(()=>[]);
+  for(const entry of entries){
+   const folder=path.join(root,entry.name);
+   if(!entry.isDirectory()||!UPDATE_DIRECTORY.test(entry.name)||folder===keep)continue;
+   for(const name of ['delta-blobs','delta.json'])await fs.rm(path.join(folder,name),{recursive:true,force:true}).catch(()=>{});
+  }
+ }
+ // 只下载本机缺少的数据，在暂存位置拼出新版；返回 null 以外的结果即可直接重启更新。
+ async function viaDelta(appRoot,signal){
+  const manifestFile=path.join(directory,'delta.json');
+  emit({network:await getNetworkRoute(info.delta.download),message:'正在比对新版与本机已安装的文件，计算需要下载的部分…'});
+  // 清单只读取一次：用校验通过的这份内容解析，校验之后文件再被替换也不受影响。
+  const verified=data=>data&&sha256(data)===info.delta.sha256?data:null;
+  let data=verified(await delta.readExpected(manifestFile,info.delta.size));
+  if(!data){
+   await downloader(info.delta,manifestFile,{signal});
+   data=verified(await delta.readExpected(manifestFile,info.delta.size));
+   if(!data)throw Error('增量清单校验失败');
+  }
+  signal.throwIfAborted();
+  const manifest=delta.validateManifest(JSON.parse(data.toString('utf8')),{version:info.latest,platform,arch});
+  const cacheDir=path.join(directory,'delta-blobs');
+  const plan=await delta.planDelta({manifest,currentRoot:appRoot,cacheDir,signal});
+  signal.throwIfAborted();
+  // 变化超过完整包一半时，直接下载完整包更省事。
+  if(plan.bytes>info.size/2)throw Object.assign(Error('本次更新变化较大'),{large:true});
+  emit({status:'downloading',mode:'delta',percent:plan.bytes?0:100,bytes:0,total:plan.bytes,
+   message:`正在增量下载 v${info.latest}，只下载变化的部分（${mb(plan.bytes)}，完整包 ${mb(info.size)}），可以关闭此窗口继续工作。`});
+  let shown=0;
+  await delta.fetchBlobs({plan,platform,arch,cacheDir,getRange,signal,onProgress:(bytes,total)=>{
+   if(Date.now()-shown<100&&bytes<total)return;
+   shown=Date.now();emit({percent:Math.floor(bytes/total*100),bytes,total});
+  }});
+  signal.throwIfAborted();
+  emit({status:'preparing',percent:100,message:'正在后台准备新版。可以关闭此窗口，继续使用工具箱。'});
+  return prepareFromDelta({platform,manifest,plan,executable:app.getPath('exe'),current:app.getVersion(),
+   version:info.latest,resources:process.resourcesPath,token,signal});
+ }
+ // cached：完整安装包已在本机且校验通过。
+ async function viaFull(signal,cached){
+  file=path.join(directory,FULL_FILE[info.kind]);
+  if(!cached){
+   emit({network:await getNetworkRoute(info.download)});
+   await downloader(info,file,{signal,onProgress:(bytes,total)=>emit({percent:Math.floor(bytes/total*100),bytes,total})});
+  }
+  signal.throwIfAborted();
+  if(info.kind!=='windows-full'){
+   emit({status:'preparing',percent:100,message:'正在后台准备新版。可以关闭此窗口，继续使用工具箱。'});
+   prepared=await prepare({platform,file,directory,current:app.getVersion(),version:info.latest,
+    executable:app.getPath('exe'),resources:process.resourcesPath,token,signal});
+   signal.throwIfAborted();
+  }
  }
  return {
   state:()=>({...state}),canQuit:()=>canQuit,isInstalling:()=>state.status==='installing',
@@ -149,7 +232,9 @@ function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.
       directory=path.join(root,info.latest+'-'+platform+'-'+arch);
       const reason=await fs.readFile(path.join(directory,'healthy.failed'),'utf8').catch(()=>null);
       if(reason)message='上次更新未完成：'+reason.trim().slice(0,1000)+'。可重新准备更新。';
+      else if(info.delta)message='发现新版本 v'+info.latest+'，支持增量更新，通常只需下载变化的部分。';
      }
+     await pruneDeltaCaches(info.status==='available'?directory:null);
      return emit({...info,message});
     }catch(error){info=null;return emit({status:'error',message:error.message});}
    });
@@ -161,25 +246,36 @@ function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.
     if(!info||info.status!=='available')throw Error('请先检查更新');
     controller=new AbortController();
     const {signal}=controller;
-    emit({status:'downloading',percent:0,bytes:0,total:info.size,network:null,message:'正在下载更新…'});
+    // 增量方式在比对完本机文件之前还不知道要下载多少，先不显示大小。
+    emit({status:'downloading',percent:0,bytes:0,total:info.delta?null:info.size,fullSize:info.size,network:null,mode:info.delta?'delta':'full',message:''});
     try{
      await discard();
      await fs.mkdir(directory,{recursive:true,mode:0o700});
-     file=path.join(directory,info.kind==='mac-hot'?'installer.dmg':info.kind==='windows-hot'?'payload.zip':'installer.exe');
-     const cached=await verifyFile(file,info).then(()=>true,()=>false);
+     file=null;
+     // 已下载并校验过的完整安装包直接使用，不再比对和增量下载。
+     const cached=await verifyFile(path.join(directory,FULL_FILE[info.kind]),info).then(()=>true,()=>false);
      signal.throwIfAborted();
-     if(!cached){
-      emit({network:await getNetworkRoute(info.download)});
-      await downloader(info,file,{signal,onProgress:(bytes,total)=>emit({percent:Math.floor(bytes/total*100),bytes,total})});
+     if(info.delta&&cached)emit({mode:'full',total:info.size,message:'已有下载并校验过的完整安装包，直接用它准备新版。'});
+     if(info.delta&&!cached){
+      // 应用不在正式位置时直接提示，不改为下载完整安装包。
+      const installed=locate(platform,app.getPath('exe'));
+      token=newToken();
+      try{prepared=await viaDelta(installed,signal);}
+      catch(error){
+       if(signal.aborted||ENVIRONMENT_ERRORS.has(error.code))throw error;
+       await discard();
+       emit({status:'downloading',mode:'full',percent:0,bytes:0,total:info.size,
+        message:(error.large?'本次更新变化较大，':'增量更新未完成（'+error.message+'），')+'正在改为下载完整安装包，可以关闭此窗口继续工作。'});
+      }
+     }
+     if(!prepared){
+      // 换一个新的暂存位置，不与增量方式可能未清理干净的目录冲突。
+      token=newToken();
+      await viaFull(signal,cached);
+      // 完整安装包已可直接使用，增量缓存不再需要；增量方式准备好时保留缓存，未重启就退出后可以直接再用。
+      await fs.rm(path.join(directory,'delta-blobs'),{recursive:true,force:true}).catch(()=>{});
      }
      signal.throwIfAborted();
-     token=crypto.randomBytes(16).toString('hex');
-     if(info.kind!=='windows-full'){
-      emit({status:'preparing',percent:100,message:'正在后台准备新版。可以关闭此窗口，继续使用工具箱。'});
-      prepared=await prepare({platform,file,directory,current:app.getVersion(),version:info.latest,
-       executable:app.getPath('exe'),resources:process.resourcesPath,token,signal});
-      signal.throwIfAborted();
-     }
      return emit({status:'downloaded',percent:100,message:prepared?
       '新版已准备好。保存当前工作后，点击「重启更新」即可打开新版。':
       '此版本提供完整安装包。重启后将执行安装，完成后自动打开工具箱。'});
@@ -194,7 +290,7 @@ function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.
   install(){
    if(operation)return operation;
    return run(async()=>{
-    if(disposed||state.status!=='downloaded'||!file)throw Error('请先完成更新准备');
+    if(disposed||state.status!=='downloaded'||!(file||prepared))throw Error('请先完成更新准备');
     if(!app.isPackaged)throw Error('请在已安装的工具箱中执行更新');
     if(business.isBusy())throw Error('任务正在执行，请完成后再重启更新');
     const clickedAt=Date.now();

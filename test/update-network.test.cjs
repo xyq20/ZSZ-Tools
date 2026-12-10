@@ -19,3 +19,13 @@ test('proxy transport aborts stalled response bodies and rejects oversized updat
  const network=createUpdateNetwork(s,{idleTimeout:20});await assert.rejects(async()=>{for await(const c of await network.response(url)){}},/无响应/);
  const large=createUpdateNetwork(fake(async()=>new Response('a'.repeat(262145))));await assert.rejects(large.manifest('https://api.github.com/repos/xyq20/ZSZ-Tools/releases/latest'),/过大/);
 });
+test('range requests send the requested span and refuse a server that ignores it',async()=>{
+ let options;
+ const network=createUpdateNetwork(fake(async(u,o)=>{options=o;return new Response('cdef',{status:206,headers:{'content-range':'bytes 2-5/10'}});}));
+ const parts=[];for await(const chunk of await network.range(url,2,5))parts.push(chunk);
+ assert.equal(Buffer.concat(parts).toString(),'cdef');assert.equal(options.headers.Range,'bytes=2-5');assert.equal(options.credentials,'omit');
+ await assert.rejects(createUpdateNetwork(fake(async()=>new Response('abcdefghij'))).range(url,2,5),/HTTP 200/);
+ await assert.rejects(createUpdateNetwork(fake(async()=>new Response('defg',{status:206,headers:{'content-range':'bytes 3-6/10'}}))).range(url,2,5),/范围不符/);
+ await assert.rejects(network.range(url,5,2),/范围无效/);
+ await assert.rejects(network.range('https://evil.example/x',0,1));
+});

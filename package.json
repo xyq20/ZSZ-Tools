@@ -1,6 +1,6 @@
 {
   "name": "team-toolkit",
-  "version": "0.4.81",
+  "version": "0.4.83",
   "private": true,
   "main": "bootstrap.cjs",
   "scripts": {
@@ -26,7 +26,7 @@
   "build": {
     "appId": "local.team.toolkit",
     "productName": "钊叔工具箱",
-    "artifactBuildCompleted": "scripts/verify-mac-dmg.cjs",
+    "artifactBuildCompleted": "scripts/artifact-built.cjs",
     "afterPack": "scripts/pack-taobao-reminder-defaults.cjs",
     "electronLanguages": [
       "zh-CN",

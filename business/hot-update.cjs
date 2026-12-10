@@ -8,6 +8,33 @@ const {execFile, spawn} = require('node:child_process');
 const exec = require('node:util').promisify(execFile);
 const {setTimeout:delay} = require('node:timers/promises');
 const {prepareStore, readActive, EXE} = require('./windows-versions.cjs');
+const {assembleTree, removeTree, openRegular, readAt} = require('./delta-update.cjs');
+
+// 删除未完成的新版：用不经过 asar 处理的文件接口，app.asar 才能当普通文件删掉。
+// 删不掉时仍报告原来的错误，并留下退役标记，Windows 下次准备更新时再清理这个槽位。
+async function abandon(staged) {
+  await removeTree(staged).catch(()=>physical.writeFile(path.join(staged,'.toolkit-retired'),'').catch(()=>{}));
+}
+
+// 直接读取 app.asar 头部中的 package.json，不经过 Electron 的 asar 缓存，读完即关闭文件，
+// 之后删除或替换暂存的新版时不会被占用。
+async function asarPackage(file) {
+  const {handle}=await openRegular(file);
+  try {
+    const prefix=await readAt(handle,0,16);
+    const size=prefix?.readUInt32LE(4),length=prefix?.readUInt32LE(12);
+    if(!prefix||length+8>size||size>64*1024*1024)throw Error('新版 app.asar 格式无效');
+    const header=await readAt(handle,16,length);
+    const entry=header&&JSON.parse(header.toString('utf8')).files?.['package.json'];
+    const offset=Number(entry?.offset);
+    if(!entry||entry.unpacked||!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(entry.size)||entry.size>1024*1024)throw Error('新版 app.asar 中缺少 package.json');
+    const data=await readAt(handle,8+size+offset,entry.size);
+    if(!data)throw Error('新版 app.asar 格式无效');
+    return JSON.parse(data.toString('utf8'));
+  } finally {
+    await handle.close();
+  }
+}
 
 function runtime(resources, platform) {
   return {
@@ -16,11 +43,33 @@ function runtime(resources, platform) {
   };
 }
 
-async function macPayload({file,directory,executable,version,token,signal}) {
+function macTarget(executable) {
   const target = path.resolve(executable,'../../..');
   if(!target.endsWith('.app') || target.includes('/AppTranslocation/') || target.startsWith('/Volumes/')) {
     throw Error('请先将工具箱放入“应用程序”后再更新');
   }
+  return target;
+}
+
+// 增量更新以当前正在运行的版本作为本机文件来源。
+function currentRoot(platform, executable) {
+  return platform==='win32' ? path.dirname(executable) : macTarget(executable);
+}
+
+async function checkMacIdentity(app,version,signal) {
+  const plist=path.join(app,'Contents/Info.plist');
+  for(const [key,expected] of Object.entries({CFBundleIdentifier:'local.team.toolkit',CFBundleShortVersionString:version,CFBundleExecutable:'钊叔工具箱'})){
+    const {stdout}=await exec('/usr/bin/plutil',['-extract',key,'raw','-o','-',plist],{signal});
+    if(stdout.trim()!==expected)throw Error('更新包中的应用身份或版本不匹配');
+  }
+}
+
+function macPrepared(target,staged) {
+  return {target,staged,binary:path.join(staged,'Contents/MacOS/钊叔工具箱'),resources:path.join(staged,'Contents/Resources')};
+}
+
+async function macPayload({file,directory,executable,version,token,signal}) {
+  const target = macTarget(executable);
   const parent=path.dirname(target);
   const staged=path.join(parent,'.toolkit-update-'+token+'.app');
   const mount=path.join(directory,'mount-'+token);
@@ -32,21 +81,17 @@ async function macPayload({file,directory,executable,version,token,signal}) {
     attached=true;
     signal.throwIfAborted();
     const source=path.join(mount,'钊叔工具箱.app');
-    const plist=path.join(source,'Contents/Info.plist');
-    for(const [key,expected] of Object.entries({CFBundleIdentifier:'local.team.toolkit',CFBundleShortVersionString:version,CFBundleExecutable:'钊叔工具箱'})){
-      const {stdout}=await exec('/usr/bin/plutil',['-extract',key,'raw','-o','-',plist],{signal});
-      if(stdout.trim()!==expected)throw Error('更新包中的应用身份或版本不匹配');
-    }
+    await checkMacIdentity(source,version,signal);
     await fs.mkdir(staged,{mode:0o700});owned=true;
     await exec('/usr/bin/ditto',[source,staged],{timeout:240000,signal});
-    return {target,staged,binary:path.join(staged,'Contents/MacOS/钊叔工具箱'),resources:path.join(staged,'Contents/Resources')};
+    return macPrepared(target,staged);
   } catch(error) {
-    if(owned)await fs.rm(staged,{recursive:true,force:true});
+    if(owned)await abandon(staged);
     throw error;
   } finally {
     if(attached)await exec('/usr/bin/hdiutil',['detach',mount],{timeout:30000}).catch(()=>
       exec('/usr/bin/hdiutil',['detach','-force',mount],{timeout:30000})).catch(async error=>{
-       if(owned)await fs.rm(staged,{recursive:true,force:true});
+       if(owned)await abandon(staged);
        throw error;
       });
     await fs.rmdir(mount).catch(()=>{});
@@ -74,19 +119,23 @@ async function windowsPayload({file,executable,current,version,token,signal,reso
   await fs.mkdir(staged,{mode:0o700});
   try {
     await exec(worker.python,['-I','-B','-X','utf8',worker.script,'extract',file,staged],{windowsHide:true,timeout:300000,signal});
-    const next=path.join(staged,'resources');
-    const metadata=JSON.parse(await fs.readFile(path.join(next,'app.asar','package.json'),'utf8'));
-    if(metadata.name!=='team-toolkit'||metadata.version!==version)throw Error('更新包中的应用身份或版本不匹配');
-    await warmWindows(staged,next,signal);
-    // Local defaults belong to this installation; the public payload does not carry them.
-    const defaults='taobao-reminders-defaults.json';
-    try{await fs.copyFile(path.join(resources,defaults),path.join(next,defaults),require('node:fs').constants.COPYFILE_EXCL);}
-    catch(error){if(!['ENOENT','EEXIST'].includes(error.code))throw error;}
-    return {staged,previousActive,binary:path.join(staged,EXE),resources:next};
+    return await finishWindows({staged,previousActive,resources,version,signal});
   } catch(error) {
-    await fs.rm(staged,{recursive:true,force:true,maxRetries:5,retryDelay:150});
+    await abandon(staged);
     throw error;
   }
+}
+
+async function finishWindows({staged,previousActive,resources,version,signal}) {
+  const next=path.join(staged,'resources');
+  const metadata=await asarPackage(path.join(next,'app.asar'));
+  if(metadata.name!=='team-toolkit'||metadata.version!==version)throw Error('更新包中的应用身份或版本不匹配');
+  await warmWindows(staged,next,signal);
+  // Local defaults belong to this installation; the public payload does not carry them.
+  const defaults='taobao-reminders-defaults.json';
+  try{await fs.copyFile(path.join(resources,defaults),path.join(next,defaults),require('node:fs').constants.COPYFILE_EXCL);}
+  catch(error){if(!['ENOENT','EEXIST'].includes(error.code))throw error;}
+  return {staged,previousActive,binary:path.join(staged,EXE),resources:next};
 }
 
 async function fingerprint(file) {
@@ -95,18 +144,45 @@ async function fingerprint(file) {
   return [stat.dev,stat.ino,stat.size,stat.mtimeNs].join('/');
 }
 
-async function prepareHot(options) {
-  const prepared=options.platform==='win32'?await windowsPayload(options):await macPayload(options);
+async function seal(prepared,{platform,resources,signal}) {
   try{
-    const nextRuntime=runtime(prepared.resources,options.platform);
+    const nextRuntime=runtime(prepared.resources,platform);
     const files=[prepared.binary,path.join(prepared.resources,'app.asar'),nextRuntime.python,nextRuntime.script];
     prepared.files=files;
     prepared.stamps=await Promise.all(files.map(fingerprint));
-    prepared.worker=runtime(options.resources,options.platform);
-    options.signal.throwIfAborted();
+    prepared.worker=runtime(resources,platform);
+    signal.throwIfAborted();
     return prepared;
   }catch(error){
-    await fs.rm(prepared.staged,{recursive:true,force:true});
+    await abandon(prepared.staged);
+    throw error;
+  }
+}
+
+async function prepareHot(options) {
+  const prepared=options.platform==='win32'?await windowsPayload(options):await macPayload(options);
+  return seal(prepared,options);
+}
+
+// 增量更新：在与完整包相同的暂存位置，用本机文件和已校验的下载数据拼出新版，之后沿用同一套切换与回滚。
+async function prepareDelta({platform,manifest,plan,executable,current,version,token,signal,resources}) {
+  let staged,target=null,previousActive=null;
+  if(platform==='win32'){
+    const store=await prepareStore(executable,current);
+    previousActive=await readActive(store);
+    staged=path.join(store,version+'-'+token);
+  }else{
+    target=macTarget(executable);
+    staged=path.join(path.dirname(target),'.toolkit-update-'+token+'.app');
+  }
+  await assembleTree({manifest,plan,staged,platform,signal});
+  try{
+    let prepared;
+    if(platform==='win32')prepared=await finishWindows({staged,previousActive,resources,version,signal});
+    else{await checkMacIdentity(staged,version,signal);prepared=macPrepared(target,staged);}
+    return await seal(prepared,{platform,resources,signal});
+  }catch(error){
+    await abandon(staged);
     throw error;
   }
 }
@@ -137,4 +213,4 @@ async function launchHot({prepared,executable,directory,token,version,clickedAt,
   }
 }
 
-module.exports={prepareHot,assertPrepared,launchHot,warmWindows};
+module.exports={prepareHot,prepareDelta,currentRoot,assertPrepared,launchHot,warmWindows,asarPackage};

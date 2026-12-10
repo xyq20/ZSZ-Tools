@@ -35,7 +35,7 @@ if(process.platform==='darwin')Menu.setApplicationMenu(Menu.buildFromTemplate([
 win=new BrowserWindow({width:1280,height:850,minWidth:1000,minHeight:680,backgroundColor:'#f5f6f8',title:'钊叔工具箱',webPreferences:{...(process.platform==='darwin'?{partition:'toolkit-local-ui'}:{}),preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
 business=require('./business/desktop.cjs').setupBusiness(win,app);
 const updateNetwork=createUpdateNetwork(require('electron').session.fromPartition('toolkit-updates'));
-updater=createUpdater({app,manifestUrl:updateConfig.manifestUrl,business,fetchRelease:updateNetwork.manifest,getNetworkRoute:updateNetwork.route,downloader:(info,file,options)=>downloadFile(info,file,{...options,getResponse:updateNetwork.response}),
+updater=createUpdater({app,manifestUrl:updateConfig.manifestUrl,business,fetchRelease:updateNetwork.manifest,getNetworkRoute:updateNetwork.route,getRange:updateNetwork.range,downloader:(info,file,options)=>downloadFile(info,file,{...options,getResponse:updateNetwork.response}),
  notify:data=>{if(!win.isDestroyed())win.webContents.send('update-progress',data);}
 });
 if(app.isPackaged){

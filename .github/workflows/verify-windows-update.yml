@@ -97,6 +97,11 @@ jobs:
           if ($LASTEXITCODE) { throw "Could not fetch the starting fixture" }
           gh release download $tag --pattern "-$version-$suffix" --output "$env:RUNNER_TEMP/offered$([IO.Path]::GetExtension($suffix))"
           if ($LASTEXITCODE) { throw "Could not fetch the candidate" }
+          $platformArch = if ($IsWindows) { "win-x64" } else { "mac-arm64" }
+          foreach ($asset in @($offer.assets | Where-Object name -Like "ZSZ-Tools-$version-$platformArch.delta.*")) {
+            gh release download $tag --pattern $asset.name --output "$env:RUNNER_TEMP/$($asset.name)"
+            if ($LASTEXITCODE) { throw "Could not fetch $($asset.name)" }
+          }
       - name: Measure prepared restart and verify the window and desktop entry
         run: node scripts/smoke-prepared-update.cjs
 

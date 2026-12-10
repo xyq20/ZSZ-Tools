@@ -110,7 +110,7 @@ const updateDialog=document.getElementById('update-dialog');
 document.getElementById('close-update').addEventListener('click',()=>updateDialog.close());
 function renderUpdate(r){
  diagnostics?.renderUpdate(r);
- const messages={idle:'点击检查更新获取新版。',checking:'正在检查更新…',current:'当前已是最新版本（v'+r.current+'）。',available:r.message||'发现新版本 v'+r.latest+'，可直接下载更新。',unsupported:r.message||'当前系统或芯片的安装包尚未发布。',error:r.message,downloading:'正在下载 v'+r.latest+'，可以关闭此窗口继续工作。',preparing:r.message,downloaded:r.message||'新版已准备好，可重启更新。',installing:r.message||'正在准备更新…'};
+ const messages={idle:'点击检查更新获取新版。',checking:'正在检查更新…',current:'当前已是最新版本（v'+r.current+'）。',available:r.message||'发现新版本 v'+r.latest+'，可直接下载更新。',unsupported:r.message||'当前系统或芯片的安装包尚未发布。',error:r.message,downloading:r.message||'正在下载 v'+r.latest+'，可以关闭此窗口继续工作。',preparing:r.message,downloaded:r.message||'新版已准备好，可重启更新。',installing:r.message||'正在准备更新…'};
  updateStatus.textContent=messages[r.status]||'请重新检查更新。';
  const notes=document.getElementById('update-notes'),notesDetails=document.getElementById('update-notes-details');
  notes.textContent=r.notes||'';notesDetails.hidden=!r.notes;
@@ -122,9 +122,10 @@ function renderUpdate(r){
  if(r.status==='preparing')bar.removeAttribute('value');else bar.value=percent;
  document.getElementById('update-percent').textContent=r.status==='preparing'?'':percent+'%';
  document.getElementById('update-progress-label').textContent=r.status==='preparing'?'正在准备新版':r.status==='downloaded'?'更新已就绪':r.status==='installing'?'正在重启':'下载进度';
- const transferred=r.status==='downloading'?r.bytes:r.size;
+ const total=r.mode==='delta'?r.total:Number.isFinite(r.total)?r.total:r.size,transferred=r.status==='downloading'?r.bytes:total;
  const route=r.network==='system-proxy'?'系统代理':r.network==='direct'?'直连':'';
- document.getElementById('update-transfer-detail').textContent=[r.total||r.size?updateSize(transferred)+' / '+updateSize(r.total||r.size):'',route].filter(Boolean).join(' · ');
+ const incremental=r.mode==='delta'&&r.fullSize?'增量，完整包 '+updateSize(r.fullSize):'';
+ document.getElementById('update-transfer-detail').textContent=[Number.isFinite(total)?updateSize(transferred)+' / '+updateSize(total):'',incremental,route].filter(Boolean).join(' · ');
  downloadButton.hidden=r.status!=='available';downloadButton.disabled=false;
  installButton.hidden=r.status!=='downloaded';installButton.disabled=false;
  cancelUpdateButton.hidden=!['downloading','preparing'].includes(r.status);

@@ -15,6 +15,12 @@ function run(program, args, cwd) {
   if (result.status !== 0) throw Error(`${path.basename(program)} exited with ${result.status ?? result.signal}`);
 }
 
+// 增量清单路径按启动打包时所在的目录给出（npm 记在 INIT_CWD）；交叉打包在临时目录中运行，先换成绝对路径。
+const previousDelta = process.env.TOOLKIT_DELTA_PREVIOUS;
+if (previousDelta && !['auto', 'none'].includes(previousDelta)) {
+  process.env.TOOLKIT_DELTA_PREVIOUS = path.resolve(process.env.INIT_CWD || process.cwd(), previousDelta);
+}
+
 let stage;
 try {
   if (process.platform === 'win32' && process.arch === 'x64') {
