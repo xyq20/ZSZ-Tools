@@ -291,12 +291,12 @@
     },
     "return-rate": {
       "source": "../../../Documents/ChatGPT/退货率（双姐）",
-      "commit": "07141512345d29857ada55db8ee6edf0facfd0a4",
+      "commit": "714f1e8b9a13bddcf1b5afd719d6347c951b12a0",
       "dirty": false,
       "files": {
         "return_report.py": {
           "target": "business/return-rate-python/return_report.py",
-          "sha256": "cd55471cab6da3f34f52fc4a2f499e9c09475010afaf6a1355d5ffbefe69645f"
+          "sha256": "642edec800c300dc0abef3edd176c2f8128d9446322deed33568a0a5d4ff5874"
         },
         "report-query.json": {
           "target": "business/return-rate-python/report-query.json",

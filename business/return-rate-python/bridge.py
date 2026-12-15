@@ -19,8 +19,8 @@ if __name__ == "__main__":
     try:
         job = json.load(sys.stdin)
         result = run_report(
-            job["month"], job["selectionGroup"], job["minimum"], job["officialConfig"],
-            job["companyId"], Path(job["output"]), tuple(job["excludedCodes"]),
+            job["month"], job["selectionGroup"], job["minimum"],
+            Path(job["output"]), tuple(job["excludedCodes"]),
             profile=Path(job["profile"]), reuse_debug_port=False, progress=progress,
         )
         send("result", {"ok": True, "value": result})

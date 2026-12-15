@@ -97,11 +97,11 @@ function setupBusiness(win,app){
  for(const [action,method] of [['monthly-choose','choose'],['monthly-plan','plan'],['monthly-preview','preview'],['monthly-save','save'],['monthly-export','export'],['monthly-reports','openReports']])handle('business-'+action,(...args)=>exclusive(()=>monthly[method](...args)));
 
  const returnRate=require('./return-rate.cjs').createReturnRateTool({
-  app,win,dialog,shell:require('electron').shell,safeStorage,
+  app,win,dialog,shell:require('electron').shell,
   progress:(message,step)=>progress('return-rate',message,step)
  });
  handle('business-return-rate-status', returnRate.status);
- for(const [action,method] of [['import','importConfig'],['start','start'],['reveal','reveal']])
+ for(const [action,method] of [['start','start'],['reveal','reveal']])
   handle('business-return-rate-'+action,(...args)=>exclusive(()=>returnRate[method](...args)));
  const erpStockRules=require('./erp-stock-rules.cjs').createErpStockRulesTool({
   app,win,dialog,shell:require('electron').shell,

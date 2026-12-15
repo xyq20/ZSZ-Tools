@@ -5,7 +5,6 @@ import argparse
 from calendar import monthrange
 from contextlib import contextmanager
 from datetime import date, datetime, time as day_time, timedelta, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,8 +12,7 @@ import re
 import sys
 import tempfile
 import time
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -24,12 +22,12 @@ from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 ROOT = Path(__file__).resolve().parent
 ERP = "https://erpa.superboss.cc"
-REPORT = "/report/dynamic/?reportId=67949"
+ERP_HOSTS = {"erpa.superboss.cc", "erpb.superboss.cc", "erp.superboss.cc", "viperp.superboss.cc"}
+REPORT_ID = "67949"
+REPORT = f"/report/dynamic/?reportId={REPORT_ID}"
 TZ = timezone(timedelta(hours=8))
 SUPPORT = Path.home() / "Library" / "Application Support"
 PROFILE = SUPPORT / "ERP Excel Sync" / "ChromeProfile"
-OFFICIAL_CONFIG = Path.home() / "Desktop/电商自动化/6.库存监控台/.local/official.json"
-ERP_CONFIG = Path.home() / "Desktop/电商自动化/1.快麦excel导入脚本/config.json"
 TOTAL_TYPES = "1,2,5,7,8,10"
 BEFORE_TYPES = "5"
 AFTER_TYPES = "1,2,7,8,10"
@@ -43,38 +41,120 @@ REPORT_STEPS = 10
 FIXED_EXCLUDED_CODES = tuple(json.loads((ROOT / "excluded-codes.json").read_text(encoding="utf-8")))
 
 
-def shop_list(config):
-    """Load the official shop directory, including its selection groups."""
-    config = dict(config) if isinstance(config, dict) else json.loads(config.read_text())
-    secret = config.pop("appSecret")
+def erp_directory_rows(page, path, api_name, size):
+    """Read a complete list using the same GET request as the ERP report page."""
+    params = urlencode({"pageNo": 1, "pageSize": size, "api_name": api_name})
+    parts = erp_location(page.url)
+    if not is_sales_report(parts):
+        raise RuntimeError("快麦已离开销售统计分析，请检查登录状态后重试")
+    result = page.evaluate(
+        """async ({url, origin}) => {
+            if (location.origin !== origin) throw Error('快麦登录站点已变化，请重新查询');
+            const response = await fetch(url, {
+                mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
+                signal: AbortSignal.timeout(30000)
+            });
+            return response.ok ? response.json().catch(() => null) : null;
+        }""",
+        {"url": f"{path}?{params}", "origin": f"https://{parts.hostname}"},
+    )
+    if not isinstance(result, dict) or result.get("result") != 1:
+        raise RuntimeError("无法读取快麦店铺目录，请核对登录和店铺权限")
+    data = result.get("data")
+    if (not isinstance(data, dict) or not isinstance(data.get("list"), list)
+            or not all(isinstance(row, dict) for row in data["list"])
+            or not str(data.get("total")).isdecimal()):
+        raise RuntimeError("快麦店铺目录格式异常")
+    # The shop picker also returns a virtual “no shop” entry outside its total.
+    rows = [row for row in data["list"] if row.get("source") != "no_shop"]
+    if len(rows) != int(data["total"]):
+        raise RuntimeError("快麦店铺或分组列表不完整，请检查店铺权限")
+    return rows
+
+
+def report_directory(page, selection_group):
+    groups = erp_directory_rows(page, "/groupInfo/queryGroup", "groupInfo_queryGroup", 1000)
+    matches = [group for group in groups if group.get("groupName") == selection_group]
+    if len(matches) != 1:
+        raise RuntimeError(f"快麦中未找到唯一的店铺分组「{selection_group}」")
+    group = matches[0]
+    active_company = str(group.get("companyId") or "")
+    if not active_company.isdecimal() or any(str(g.get("companyId")) != active_company for g in groups):
+        raise RuntimeError("快麦登录公司无法识别，请核对当前账号")
+    members = {key.strip() for key in str(group.get("userIds") or "").split(",") if key.strip()}
+    if not members or not all(key.isdecimal() for key in members):
+        raise RuntimeError(f"选款分组「{selection_group}」缺少有效的店铺编号")
     shops = {}
-    for page in range(1, 101):
-        params = {
-            **config,
-            "method": "erp.shop.list.query",
-            "timestamp": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
-            "format": "json",
-            "version": "1.0",
-            "sign_method": "md5",
-            "pageNo": str(page),
-            "pageSize": "100",
-        }
-        signing_text = secret + "".join(k + str(params[k]) for k in sorted(params)) + secret
-        params["sign"] = hashlib.md5(signing_text.encode()).hexdigest().upper()
-        request = Request("https://gw.superboss.cc/router", data=urlencode(params).encode())
-        with urlopen(request, timeout=30) as response:
-            result = json.load(response)
-        if not result.get("success") or not isinstance(result.get("list"), list):
-            raise RuntimeError(f"官方店铺接口查询失败（{result.get('code', '无错误码')}）")
-        batch = result["list"]
-        for shop in batch:
-            key = str(int(shop["userId"]))
-            if key in shops or not shop.get("source"):
-                raise RuntimeError("官方店铺列表出现重复编号或缺少平台")
-            shops[key] = shop
-        if len(batch) < 100:
-            return shops
-    raise RuntimeError("官方店铺列表超过可验证分页范围")
+    for shop in erp_directory_rows(page, "/shop/info/light/realtime", "shop_info_light_realtime", 2000):
+        key = str(shop.get("userId") or "")
+        if not key.isdecimal() or key in shops or not shop.get("source"):
+            raise RuntimeError("快麦网页店铺列表出现无效编号、重复编号或缺少平台")
+        shops[key] = shop
+    if not members.issubset(shops):
+        raise RuntimeError(f"快麦当前账号缺少「{selection_group}」分组中的店铺，请检查权限")
+    return shops, tuple(key for key in shops if key in members), active_company
+
+
+def erp_location(url):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc.lower() not in ERP_HOSTS:
+        raise RuntimeError("浏览器未进入受支持的快麦 ERP 站点，请检查登录跳转")
+    return parts
+
+
+def is_sales_report(parts):
+    route = urlsplit(parts.fragment)
+    return (
+        parts.path == "/index.html"
+        and route.path.rstrip("/") == "/report/dynamic"
+        and parse_qs(route.query).get("reportId") == [REPORT_ID]
+    )
+
+
+def open_sales_report(page, announce):
+    """Resume the report on the ERP server selected by the login redirect."""
+    page.goto(f"{ERP}/index.html#{REPORT}", wait_until="domcontentloaded", timeout=30000)
+    ready = page.get_by_role("button", name="计算数据", exact=True)
+    login = page.locator("#login-btn")
+    deadline = time.monotonic() + 180
+    login_seen = None
+    submitted = False
+    redirects = 0
+    next_navigation = 0
+    while True:
+        parts = erp_location(page.url)
+        now = time.monotonic()
+        if is_sales_report(parts) and ready.is_visible():
+            return
+        if now >= deadline:
+            if parts.path == "/login.html":
+                raise RuntimeError("等待快麦登录超时，请在独立 Chrome 中完成登录或验证码")
+            raise RuntimeError(f"销售统计分析加载超时（{parts.hostname}），请检查报表权限和网络")
+
+        if parts.path == "/login.html" and login.is_visible():
+            if login_seen is None:
+                login_seen = now
+                announce("请在独立 Chrome 窗口完成快麦登录（如出现验证码）。")
+            # Chrome may restore the saved fields after the login button appears.
+            if not submitted and now - login_seen < 5:
+                fields = page.locator("#login-company,#login-account,#login-password")
+                filled = fields.evaluate_all(
+                    "fields => fields.length === 3 && fields.every(e => e.value.trim())"
+                )
+                if filled and page.locator("#reading").count():
+                    if not page.locator("#reading").is_checked():
+                        page.locator('label[for="reading"]').click(force=True, timeout=3000)
+                    if page.locator("#reading").is_checked():
+                        submitted = True
+                        login.click(timeout=5000)
+        elif parts.path == "/index.html" and not is_sales_report(parts) and now >= next_navigation:
+            if redirects >= 3:
+                raise RuntimeError(f"快麦反复跳回首页（{parts.hostname}），请检查销售统计分析访问权限")
+            redirects += 1
+            announce(f"正在进入销售统计分析（{parts.hostname}）")
+            page.goto(f"https://{parts.hostname}/index.html#{REPORT}", wait_until="domcontentloaded", timeout=30000)
+            next_navigation = time.monotonic() + 3
+        page.wait_for_timeout(500)
 
 
 @contextmanager
@@ -99,37 +179,7 @@ def report_page(profile, *, reuse_debug_port=True, on_login=None):
                     ignore_default_args=["--use-mock-keychain", "--password-store=basic"],
                 )
                 page = context.pages[0] if context.pages else context.new_page()
-            page.goto(f"{ERP}/index.html#{REPORT}", wait_until="domcontentloaded", timeout=30000)
-            ready = page.get_by_role("button", name="计算数据", exact=True)
-            login = page.locator("#login-btn")
-            auto_attempted = False
-            login_announced = False
-            deadline = time.monotonic() + 180
-            while not ready.is_visible():
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("等待快麦登录或销售统计分析页面加载超时")
-                if login.is_visible():
-                    if not auto_attempted:
-                        auto_attempted = True
-                        fields = page.locator("#login-company,#login-account,#login-password")
-                        autofilled = fields.evaluate_all(
-                            "fields => fields.length === 3 && fields.every(e => e.value.trim())"
-                        )
-                        if autofilled:
-                            if not page.locator("#reading").is_checked():
-                                page.locator('label[for="reading"]').click(force=True)
-                            if page.locator("#reading").is_checked():
-                                login.click()
-                    if not login_announced:
-                        message = "请在独立 Chrome 窗口完成快麦登录（如出现验证码）。"
-                        if on_login:
-                            on_login(message)
-                        else:
-                            print(message, flush=True)
-                        login_announced = True
-                elif page.url.startswith(ERP + "/index.html") and "#" + REPORT not in page.url:
-                    page.goto(f"{ERP}/index.html#{REPORT}", wait_until="domcontentloaded")
-                page.wait_for_timeout(1000)
+            open_sales_report(page, on_login or print)
             yield page
         finally:
             if browser and page:
@@ -154,10 +204,14 @@ class SalesReport:
         for attempt in range(5):
             self.page.wait_for_timeout(max(0, 2500 - (time.monotonic() - self.last_request) * 1000))
             self.last_request = time.monotonic()
+            parts = erp_location(self.page.url)
+            if not is_sales_report(parts):
+                raise RuntimeError("快麦已离开销售统计分析，请检查登录状态后重试")
             reply = self.page.evaluate(
-                """async ({path, module, company, body}) => {
+                """async ({origin, path, module, company, body}) => {
+                    if (location.origin !== origin) throw Error('快麦登录站点已变化，请重新查询');
                     const response = await fetch(path, {
-                        method: 'POST', credentials: 'include',
+                        method: 'POST', mode: 'same-origin', credentials: 'same-origin',
                         headers: {
                             'Content-Type': 'application/json',
                             'Companyid': company,
@@ -169,7 +223,7 @@ class SalesReport:
                     });
                     return {status: response.status, result: await response.json().catch(() => null)};
                 }""",
-                {"path": path, "module": REPORT, "company": self.company_id,
+                {"origin": f"https://{parts.hostname}", "path": path, "module": REPORT, "company": self.company_id,
                  "body": {**body, "api_name": "kmrp_statistics_history_sale_follow_" + action}},
             )
             result = reply["result"] or {}
@@ -184,14 +238,15 @@ class SalesReport:
             return result["data"]
 
     def by_style(self, scope, work_types, codes=()):
-        if not scope:
+        # None requests ERP's all-shop total. An empty platform has zero sales.
+        if scope is not None and not scope:
             return {}
         found = {}
         batches = [codes[i:i + CODE_BATCH] for i in range(0, len(codes), CODE_BATCH)] if codes else [()]
         for batch in batches:
             body = {
                 **self.base,
-                "userIdList": ",".join(scope),
+                "userIdList": "" if scope is None else ",".join(scope),
                 "workOrderTypeList": work_types,
                 "systemOuterIdList": ",".join(batch),
                 "pageSize": PAGE_SIZE,
@@ -265,16 +320,17 @@ def collect_report_data(report, shops, selection_shop_ids, minimum, excluded_cod
         (code for code, row in candidates.items() if code not in excluded_codes and quantity(row, SALES) >= minimum),
         key=lambda code: (-quantity(candidates[code], SALES), code),
     )
-    # Once codes are selected, the split covers the full official shop directory.
+    # Remove the selection group and independently reconcile with the ERP all-shop total.
     scopes = {
         "淘宝": tuple(k for k, shop in shops.items() if shop["source"] == TAOBAO_SOURCE),
         "除淘宝": tuple(k for k, shop in shops.items() if shop["source"] != TAOBAO_SOURCE),
-        "合计": tuple(shops),
+        "合计": None,
     }
     records = {}
     for index, (label, scope) in enumerate(scopes.items()):
         completed = 3 + index * 2
-        detail = f"（{len(scope)} 家店，{len(codes)} 款）"
+        store_count = len(shops) if scope is None else len(scope)
+        detail = f"（{store_count} 家店，{len(codes)} 款）"
         if progress:
             progress(completed, f"{label} · 查询未发货仅退款{detail}")
         before = report.by_style(scope, BEFORE_TYPES, codes) if codes else {}
@@ -358,14 +414,14 @@ def export(output, month, group_name, minimum, shops, codes, candidates, records
     notes = workbook.create_sheet("统计口径")
     notes.append(("统计月份", month))
     notes.append(("采集时间（北京时间）", datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")))
-    notes.append(("统计范围", f"全部 {len(shops)} 家店铺，淘宝为平台 tb，天猫计入除淘宝。"))
+    notes.append(("统计范围", f"店铺目录共 {len(shops)} 家，淘宝为平台 tb，天猫计入除淘宝。"))
     notes.append(("选款", f"仅在「{group_name}」分组按订单商品数 ≥ {minimum} 筛选系统主商家编码。"))
     notes.append(("订单筛选", "按订单付款时间。排除未付款和作废订单，仅统计平台订单。"))
     notes.append(("售后状态", "未解决、解决中、已解决；仅过滤售后工单。"))
     notes.append(("未发货仅退款数量", "只勾选未发货仅退款，读取退货数量。"))
     notes.append(("退货退款数量", "已发货仅退款、退货、拒收退货、档口退货、档口换货，读取实退数量。"))
     notes.append(("退款率", "各类数量除以相应板块的销量；销量为零时留空。合计率按合计数量和销量计算。"))
-    notes.append(("来源", "店铺来自快麦开放平台；数量来自销售统计分析的按款报表。"))
+    notes.append(("来源", "店铺来自快麦 ERP 网页，数量来自销售统计分析的按款报表。"))
     notes.append(("核对", "各分页行数核对报表汇总；每款的淘宝与除淘宝逐项相加核对全店合计。"))
     if excluded_codes:
         notes.append(("排除编码", "、".join(excluded_codes)))
@@ -402,8 +458,8 @@ def month_window(month):
     return start, end
 
 
-def run_report(month, selection_group, minimum, official_config, company_id, output,
-               excluded_codes=(), *, profile=PROFILE, reuse_debug_port=True, progress=None):
+def run_report(month, selection_group, minimum, output, excluded_codes=(), *,
+               profile=PROFILE, reuse_debug_port=True, progress=None):
     """Collect the approved paid-month report, then publish its workbook."""
     excluded_codes = tuple(dict.fromkeys((*FIXED_EXCLUDED_CODES, *excluded_codes)))
     start, end = month_window(month)
@@ -418,14 +474,11 @@ def run_report(month, selection_group, minimum, official_config, company_id, out
         else:
             print(message, flush=True)
 
-    notify(0, "读取快麦开放平台店铺")
-    shops = shop_list(official_config)
-    selection_shop_ids = tuple(key for key, shop in shops.items() if shop.get("groupName") == selection_group)
-    if not selection_shop_ids:
-        raise RuntimeError(f"官方店铺列表中找不到分组 {selection_group!r}")
-
+    notify(0, "准备查询快麦退货率")
     notify(1, "打开快麦独立 Chrome")
     with report_page(profile, reuse_debug_port=reuse_debug_port, on_login=lambda msg: notify(1, msg)) as page:
+        notify(1, "正在从快麦 ERP 网页读取店铺并核对选款分组")
+        shops, selection_shop_ids, company_id = report_directory(page, selection_group)
         report = SalesReport(page, str(company_id), start, end)
         codes, candidates, records = collect_report_data(
             report, shops, selection_shop_ids, minimum, excluded_codes, notify
@@ -448,15 +501,11 @@ def main():
     parser.add_argument("--shop-group", default="钊叔制", help="仅用于筛选商家编码的店铺分组")
     parser.add_argument("--minimum-sales", type=int, default=100)
     parser.add_argument("--exclude-code", action="append", default=[], help="追加排除的商家编码，可重复指定")
-    parser.add_argument("--official-config", type=Path, default=OFFICIAL_CONFIG)
-    parser.add_argument("--company-id", help="默认从本机现有快麦同步项目读取")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    company_id = args.company_id or json.loads(ERP_CONFIG.read_text())["company_id"]
     output = args.output or ROOT / "output" / f"{args.month}退货率_付款时间.xlsx"
     excluded_codes = tuple(dict.fromkeys(args.exclude_code))
-    result = run_report(args.month, args.shop_group, args.minimum_sales,
-                        args.official_config, company_id, output, excluded_codes)
+    result = run_report(args.month, args.shop_group, args.minimum_sales, output, excluded_codes)
     print(result["file"], flush=True)
 
 

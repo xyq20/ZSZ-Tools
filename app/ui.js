@@ -149,7 +149,7 @@ let independentReminder=false;
 let soutuDirectory=false,soutuReady=false;
 let soutuStyles=[];
 let soutuPublishBlock='';
-let returnRateConfigured=false,hasReturnRateResult=false;
+let hasReturnRateResult=false;
 let erpRules=null,erpRulesReady=false,erpSchedule=null,erpStopping=false;
 let busy=false,currentTask=null,localTool=null,hasBook=false,hasPrices=false,hasFillablePrices=false,hasReport=false,hasMonthlyBook=false,hasMonthlyPreview=false,hasMonthlyReport=false,canSaveMonthly=false,hasStockBook=false;
 const statusFor=tool=>document.getElementById(tool+'-progress');
@@ -176,7 +176,7 @@ function refreshActions(){
  refreshSoutuActions();
  refreshErpRulesActions(locked);
  for(const [id,ready] of [
-  ['return-rate-start',returnRateReady()],['return-rate-reveal',hasReturnRateResult],
+  ['return-rate-reveal',hasReturnRateResult],
   ['taobao-reminders-enabled',!independentReminder],['sycm-start',hasSycmBook],['sycm-results',true],
   ['taobao-prepare',hasTaobaoFolder],['taobao-publish',taobaoReady],
   ['price-query',hasBook],['price-save',hasFillablePrices],['price-export',hasPrices],
@@ -419,28 +419,15 @@ const lastPaidMonth = `${paidMonth===1 ? paidYear-1 : paidYear}-${String(paidMon
 returnRateField('month').value = lastPaidMonth;
 returnRateField('month').max = lastPaidMonth;
 
-function returnRateReady() {
-  return returnRateConfigured && /^\d{1,20}$/.test(returnRateField('company').value.trim());
-}
-returnRateField('company').addEventListener('input',refreshActions);
-
-function renderReturnRateConfig(state) {
-  returnRateConfigured = state.configured;
-  if (state.fixedExcludedCodes?.length) {
-    const fixed = returnRateField('fixed-exclusions');
-    fixed.textContent = '每月固定排除：' + state.fixedExcludedCodes.join('、');
-    fixed.hidden = false;
-  }
-  returnRateField('config').textContent = state.source || '请导入快麦开放平台 JSON 配置。';
-  if (state.companyId && !returnRateField('company').value) returnRateField('company').value = state.companyId;
-  if (!state.configured || !returnRateField('company').value) returnRateField('settings').open = true;
-  refreshActions();
-}
 async function loadReturnRateConfig() {
   try {
-    renderReturnRateConfig(await call('return-rate-status'));
+    const {fixedExcludedCodes} = await call('return-rate-status');
+    const fixed = returnRateField('fixed-exclusions');
+    fixed.textContent = '每月固定排除：' + fixedExcludedCodes.join('、');
+    fixed.hidden = false;
+    refreshActions();
   } catch (error) {
-    renderReturnRateConfig({configured:false, source:error.message});
+    statusFor('return-rate').textContent = error.message;
   }
 }
 function renderReturnRateProgress({completed,total}) {
@@ -450,14 +437,6 @@ function renderReturnRateProgress({completed,total}) {
   bar.value = completed;
   returnRateField('percent').textContent = Math.floor(completed * 100 / total) + '%';
 }
-returnRateField('import').addEventListener('click', () => run('return-rate', async () => {
-  const state = await call('return-rate-import');
-  if (state) {
-    returnRateField('company').value = state.companyId || returnRateField('company').value;
-    renderReturnRateConfig(state);
-    statusFor('return-rate').textContent = 'API 配置已导入。';
-  }
-}));
 returnRateField('form').addEventListener('submit', event => {
   event.preventDefault();
   return run('return-rate', async () => {
@@ -470,7 +449,6 @@ returnRateField('form').addEventListener('submit', event => {
       selectionGroup:returnRateField('group').value,
       minimum:returnRateField('minimum').valueAsNumber,
       excluded:returnRateField('excluded').value,
-      companyId:returnRateField('company').value,
     });
     if (!result) {
       statusFor('return-rate').textContent = '已取消保存。';

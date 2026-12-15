@@ -107,8 +107,6 @@ dialog{width:min(480px,calc(100vw - 48px));border:1px solid #e5e8ed;border-radiu
 
 #return-rate-form{max-width:700px}
 #return-rate-task,#return-rate-totals{max-width:700px}
-#return-rate-settings{margin:18px 0}
-#return-rate-settings summary{cursor:pointer}
 .return-rate-excluded{display:grid;gap:7px;margin:14px 0;color:#576579;font-size:13px}
 .return-rate-excluded textarea{font:inherit;color:inherit;resize:vertical;background:white;border:1px solid #d8dce5;border-radius:7px;padding:10px}
 #return-rate-progress{overflow-wrap:anywhere}

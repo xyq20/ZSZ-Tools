@@ -545,7 +545,12 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
       const [evidence, preview] = await Promise.all([ctx.erpEvidence(), lastPreview(ctx)]);
       return {login: {evidence}, lastPreview: preview};
     },
-    'return-rate': async ctx => ({imported: Boolean(await io.stat(ctx.at('return-rate', 'kuaimai-api.enc')))}),
+    'return-rate': async () => {
+      const {returnRateProfile} = require('./return-rate.cjs');
+      const profile = await returnRateProfile(app, proc.platform, io.stat);
+      const info = await io.stat(nodePath.join(profile, 'Default', 'Preferences'));
+      return {login: {evidence: Boolean(info), at: mtimeOf(info)}};
+    },
     taobao: taobaoProbe,
     'taobao-reminders': remindersProbe,
     'taobao-stock': stockProbe,
@@ -620,8 +625,7 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
   }
 
   async function factsProbe(ctx) {
-    const [api, key] = await Promise.all([io.stat(ctx.at('return-rate', 'kuaimai-api.enc')), io.stat(ctx.at('taobao', 'model-key.bin'))]);
-    return {apiAt: mtimeOf(api), keyAt: mtimeOf(key)};
+    return {keyAt: mtimeOf(await io.stat(ctx.at('taobao', 'model-key.bin')))};
   }
 
   function reminderNote(value) {
@@ -637,12 +641,12 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
     const report = ok('report'), price = ok('price'), returnRate = ok('return-rate'), taobao = ok('taobao');
     const reminder = ok('taobao-reminders'), stock = ok('taobao-stock'), sycm = ok('sycm'), soutu = ok('taobao-soutu');
     const keyOwner = taobao || soutu;
-    const imported = returnRate ? returnRate.imported === true : null;
     return [
       {id: 'kuaimai-erp', label: '快麦 ERP', tools: ['report', 'monthly'], state: evidence(report?.login?.evidence ?? null), at: null},
       {id: 'kuaimai-scm', label: '快麦通', tools: ['price'], state: evidence(price?.login?.evidence ?? null), at: null},
-      {id: 'kuaimai-api', label: '快麦 API 配置', tools: ['return-rate'], state: imported ? 'configured' : 'unknown',
-        at: imported ? facts?.apiAt ?? null : null, ...(imported === false ? {note: '未导入；进入退货率报表时会检查本机库存监控台配置'} : {})},
+      {id: 'return-rate-erp', label: '退货率专用 Chrome', tools: ['return-rate'],
+        state: evidence(returnRate?.login?.evidence), at: returnRate?.login?.at ?? null,
+        note: '查询时自动核对快麦登录和店铺权限'},
       {id: 'taobao', label: '淘宝专用浏览器', tools: ['taobao'], state: presence(taobao, taobao?.login?.evidence), at: taobao?.login?.at ?? null},
       {id: 'deepseek', label: 'DeepSeek 密钥', tools: ['taobao', 'taobao-soutu'],
         state: keyOwner ? (keyOwner.hasKey ? 'configured' : 'missing') : 'unknown', at: keyOwner?.hasKey ? facts?.keyAt ?? null : null},

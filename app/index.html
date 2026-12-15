@@ -119,14 +119,6 @@
     <label class="return-rate-excluded">追加排除商家编码（可选）
       <textarea id="return-rate-excluded" rows="3" maxlength="20000" placeholder="多个编码用逗号或换行分隔" data-job></textarea>
     </label>
-    <details id="return-rate-settings">
-      <summary>快麦连接设置</summary>
-      <div class="form">
-        <label>ERP 公司编号<input id="return-rate-company" inputmode="numeric" pattern="[0-9]{1,20}" maxlength="20" data-job></label>
-        <button id="return-rate-import" type="button" data-job>导入 API 配置</button>
-      </div>
-      <p id="return-rate-config" role="status">正在检查本机 API 配置…</p>
-    </details>
     <div class="toolbar">
       <button id="return-rate-start" type="submit" data-job disabled>查询并导出 Excel</button>
       <button id="return-rate-reveal" type="button" data-job disabled>显示导出文件</button>

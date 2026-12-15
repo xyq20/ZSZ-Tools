@@ -53,7 +53,7 @@ async function plant(root,{corrupt=false}={}){
  await put(root,'sycm/runs/run-x/output/sycm/progress.json',JSON.stringify({stage:'incomplete',index:40,total:60,ok:38,fail:2,skipped:0,name:'PLANTED生意参谋商品',error:'PLANTED错误详情'}));
  await put(root,'sycm/auth/chrome_profile/Default/Preferences','{}');
  await put(root,'sycm/auth/login_meta.json',JSON.stringify({saved_at:'2026-11-17T09:00:00+08:00'}));
- await put(root,'return-rate/kuaimai-api.enc','ENCRYPTED-API');
+ await put(root,'return-rate/chrome/Default/Preferences','{}');
  await fs.mkdir(path.join(root,'monthly-runs','2026-11-15-abc123'),{recursive:true});
  await put(root,'logs/toolkit-errors.log',JSON.stringify({at:'2026-11-20T09:52:00.000Z',action:'return-rate-start',tool:'return-rate',
   message:`appSecret=PLANTEDAPPSECRET123 回调 ${WEBHOOK}`})+'\n'+'not json\n');
@@ -187,7 +187,7 @@ test('overview and snapshot report counts without leaking planted secrets or tou
  assert.deepEqual(overview.env,{encryption:true,python:true,browser:{name:null},components:{ok:true,missing:[]}});
  assert.equal(tools.report.login.evidence,true);assert.equal(tools.monthly.login.evidence,true);assert.equal(tools.price.login.evidence,false);
  assert.deepEqual(tools.monthly.lastPreview?.node,'2026-11-15');
- assert.equal(tools['return-rate'].imported,true);
+ assert.equal(tools['return-rate'].login.evidence,true);
  assert.equal(tools.taobao.login.evidence,true);assert.equal(tools.taobao.hasKey,true);assert.equal(tools.taobao.recordsError,false);
  assert.equal(tools.taobao.recordsUnchecked,false);
  assert.equal(tools.taobao.records.unknown+tools.taobao.records.submitted,2);assert.equal(tools.taobao.records.published,1);
@@ -211,7 +211,7 @@ test('overview and snapshot report counts without leaking planted secrets or tou
  assert.match(snapshot.update.failures[0].reason,/~/);
  assert.equal(snapshot.logins.length,9);
  const states=Object.fromEntries(snapshot.logins.map(l=>[l.id,l.state]));
- assert.deepEqual(states,{'kuaimai-erp':'present','kuaimai-scm':'missing','kuaimai-api':'configured',taobao:'present',deepseek:'configured',
+ assert.deepEqual(states,{'kuaimai-erp':'present','kuaimai-scm':'missing','return-rate-erp':'present',taobao:'present',deepseek:'configured',
   'qianniu-reminders':'present','taobao-stock':'present',sycm:'present','qianniu-soutu':'present'});
  assert.equal(snapshot.logins.find(l=>l.id==='qianniu-reminders').note,'Webhook 已配置 · @小谭 已配置 · 每天 09:05');
  assert.equal(snapshot.logins.find(l=>l.id==='taobao-stock').note,'已绑定店铺');
@@ -330,7 +330,7 @@ test('an empty userData directory still returns a complete overview and snapshot
  assert.deepEqual(overview.env.components,{ok:false,missing:['monthly','return-rate','sycm','taobao-reminders','taobao-stock','erp-stock-rules']});
  assert.deepEqual(snapshot.errors,[]);assert.deepEqual(snapshot.update,{pending:false,failures:[]});
  assert.deepEqual(snapshot.logs,{startup:null,install:null,events:null});
- assert.equal(snapshot.logins.find(l=>l.id==='kuaimai-api').note,'未导入；进入退货率报表时会检查本机库存监控台配置');
+ assert.equal(snapshot.logins.find(l=>l.id==='return-rate-erp').note,'查询时自动核对快麦登录和店铺权限');
  assert.deepEqual(await fs.readdir(root),[]);
 });
 
