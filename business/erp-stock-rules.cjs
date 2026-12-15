@@ -5,8 +5,7 @@ const {setTimeout: delay} = require('node:timers/promises');
 const {runtimePaths, runPython} = require('./monthly.cjs');
 const {createErpStockSchedule, parseInterval} = require('./erp-stock-schedule.cjs');
 
-const ERP_COOKIE_DOMAINS = new Set(['superboss.cc',
-  'erpa.superboss.cc', 'erpb.superboss.cc', 'erp.superboss.cc', 'viperp.superboss.cc']);
+const {isErpCookieDomain} = require('./kuaimai-origins.cjs');
 const CAPACITY_RETRY_SECONDS = 180;
 
 function ruleKey(rule) {
@@ -48,7 +47,7 @@ function selectedRules(rules, numbers) {
 }
 
 function chromeCookies(cookies) {
-  return cookies.filter(cookie => ERP_COOKIE_DOMAINS.has(cookie.domain?.replace(/^\./, '').toLowerCase())).map(cookie => {
+  return cookies.filter(cookie => isErpCookieDomain(cookie.domain)).map(cookie => {
     const {name, value, domain, path: cookiePath, httpOnly, secure, sameSite, expirationDate} = cookie;
     const policy = {strict: 'Strict', lax: 'Lax', no_restriction: 'None'}[sameSite];
     return {

@@ -1,6 +1,7 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm');
 const {EventEmitter}=require('node:events');
-const {erpOrigin,validatePayload,requestInErpPage}=require('../business/erp-page.cjs');
+const {erpOrigin,validatePayload,requestInErpPage,waitForPage}=require('../business/erp-page.cjs');
+const {SCM_ORIGIN,serviceOrigin,isErpCookieDomain}=require('../business/kuaimai-origins.cjs');
 const {restoreWindow,bindLoginWindow}=require('../business/windows.cjs');
 test('ERP response reports actual server errors instead of inventing permission errors',()=>{
  assert.throws(()=>validatePayload({success:false,errorMsg:'请求异常，请稍后重试访问.'},true),/请求异常/);
@@ -10,9 +11,27 @@ test('ERP response reports actual server errors instead of inventing permission 
  for(const url of ['https://erpb.superboss.cc/index.html','https://viperp.superboss.cc'])assert(erpOrigin(url));
  for(const url of ['https://erpb.superboss.cc.evil.test','http://erpb.superboss.cc','https://login.superboss.cc'])assert.equal(erpOrigin(url),null);
 });
+test('ERP and SCM follow numbered shards without accepting another service or a lookalike',async()=>{
+ for(const suffix of ['','a','b','4','27','c2']){
+  for(const prefix of ['','vip']){
+   const erp='https://'+prefix+'erp'+suffix+'.superboss.cc';
+   const scm='https://'+prefix+'scm'+suffix+'.superboss.cc';
+   assert.equal(erpOrigin(erp+'/index.html'),erp);
+   assert.equal(erpOrigin(scm),null);
+   assert.equal(serviceOrigin(erp,SCM_ORIGIN),null);
+   assert.equal(serviceOrigin(scm+'/supplier/prod/center',SCM_ORIGIN),scm);
+   assert(isErpCookieDomain('.'+new URL(erp).hostname));
+   assert(!isErpCookieDomain(new URL(scm).hostname));
+  }
+ }
+ for(const url of ['https://user@erp4.superboss.cc','https://erp4.superboss.cc:8443','https://erptest.superboss.cc',
+   'https://erp4.superboss.cc.invalid','blob:https://erp4.superboss.cc/id'])assert.equal(erpOrigin(url),null);
+ const win={isDestroyed:()=>false,webContents:{isLoading:()=>false,getURL:()=> 'https://scm4.superboss.cc/supplier/prod/center'}};
+ assert.equal(await waitForPage(win,SCM_ORIGIN),'https://scm4.superboss.cc');
+});
 test('monthly request uses authenticated page fetch on the redirected ERP shard',async()=>{
  let called=false;const payload={result:1,data:{list:[{itemOuterId:'test'}]}};
- const win={isDestroyed:()=>false,webContents:{isLoading:()=>false,getURL:()=> 'https://erpb.superboss.cc/index.html',executeJavaScript:expression=>vm.runInNewContext(expression,{location:{origin:'https://erpb.superboss.cc'},AbortSignal,fetch:async(url,options)=>{called=true;assert.equal(url,'/report/sale/dimensions/list');assert.equal(options.credentials,'include');assert.equal(options.headers.Companyid,'111873');assert.equal(new URLSearchParams(options.body).get('asTypes'),'1,2,7,8,10');return {ok:true,status:200,headers:{get:()=>null},json:async()=>payload};}})}};
+ const win={isDestroyed:()=>false,webContents:{isLoading:()=>false,getURL:()=> 'https://erp4.superboss.cc/index.html',executeJavaScript:expression=>vm.runInNewContext(expression,{location:{origin:'https://erp4.superboss.cc'},AbortSignal,fetch:async(url,options)=>{called=true;assert.equal(url,'/report/sale/dimensions/list');assert.equal(options.credentials,'include');assert.equal(options.headers.Companyid,'111873');assert.equal(new URLSearchParams(options.body).get('asTypes'),'1,2,7,8,10');return {ok:true,status:200,headers:{get:()=>null},json:async()=>payload};}})}};
  assert.equal(await requestInErpPage(win,'/report/sale/dimensions/list',{asTypes:'1,2,7,8,10'}),payload);assert(called);
  await assert.rejects(requestInErpPage(win,'/other',{}),/不支持/);
 });
@@ -27,8 +46,8 @@ test('report query reaches after-sale and finance endpoints through the desktop 
  const {queryReport}=require('../business/reports.cjs');
  const config=require('../modules/report/report-config.json');
  const calls=[];
- const win={isDestroyed:()=>false,webContents:{isLoading:()=>false,getURL:()=> 'https://erpa.superboss.cc/index.html',executeJavaScript:expression=>vm.runInNewContext(expression,{
-  location:{origin:'https://erpa.superboss.cc'},AbortSignal,
+ const win={isDestroyed:()=>false,webContents:{isLoading:()=>false,getURL:()=> 'https://erpc2.superboss.cc/index.html',executeJavaScript:expression=>vm.runInNewContext(expression,{
+  location:{origin:'https://erpc2.superboss.cc'},AbortSignal,
   fetch:async(route,options)=>{
    calls.push(route);
    const body=JSON.parse(options.body);

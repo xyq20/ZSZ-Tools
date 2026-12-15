@@ -22,7 +22,7 @@ from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 ROOT = Path(__file__).resolve().parent
 ERP = "https://erpa.superboss.cc"
-ERP_HOSTS = {"erpa.superboss.cc", "erpb.superboss.cc", "erp.superboss.cc", "viperp.superboss.cc"}
+ERP_AUTHORITY = re.compile(r"(?:vip)?erp[a-z]?[0-9]*\.superboss\.cc(?::443)?")
 REPORT_ID = "67949"
 REPORT = f"/report/dynamic/?reportId={REPORT_ID}"
 TZ = timezone(timedelta(hours=8))
@@ -97,7 +97,7 @@ def report_directory(page, selection_group):
 
 def erp_location(url):
     parts = urlsplit(url)
-    if parts.scheme != "https" or parts.netloc.lower() not in ERP_HOSTS:
+    if parts.scheme != "https" or not ERP_AUTHORITY.fullmatch(parts.netloc.lower()):
         raise RuntimeError("浏览器未进入受支持的快麦 ERP 站点，请检查登录跳转")
     return parts
 
@@ -147,7 +147,7 @@ def open_sales_report(page, announce):
                     if page.locator("#reading").is_checked():
                         submitted = True
                         login.click(timeout=5000)
-        elif parts.path == "/index.html" and not is_sales_report(parts) and now >= next_navigation:
+        elif parts.path in ("", "/", "/index.html") and not is_sales_report(parts) and now >= next_navigation:
             if redirects >= 3:
                 raise RuntimeError(f"快麦反复跳回首页（{parts.hostname}），请检查销售统计分析访问权限")
             redirects += 1

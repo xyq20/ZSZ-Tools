@@ -21,13 +21,15 @@ from playwright.sync_api import Error, TimeoutError, expect, sync_playwright
 
 
 ROOT = Path(__file__).resolve().parent
-ERP_HOSTS = {"erpa.superboss.cc", "erpb.superboss.cc", "erp.superboss.cc", "viperp.superboss.cc"}
+ERP_AUTHORITY = re.compile(r"(?:vip)?erp[a-z]?[0-9]*\.superboss\.cc(?::443)?")
 RULES_ROUTE = "/index.html#/stock/new_rule/"
 RULES_URL = "https://erpa.superboss.cc" + RULES_ROUTE
 LIST_REQUEST = "/stock/upload/newRule/ruleList"
 UPLOAD_REQUEST = "/stock/upload/newRule/manual"
 ACCOUNT_REQUEST = "/user/info"
-ACCOUNT_FINGERPRINT_PREFIX = "erp-account-v1:"
+ACCOUNT_FINGERPRINT_PREFIX = "erp-account-v2:"
+LEGACY_ACCOUNT_PREFIX = "erp-account-v1:"
+LEGACY_HOSTS = ("erpa.superboss.cc", "erpb.superboss.cc", "erp.superboss.cc", "viperp.superboss.cc")
 UPLOAD_LIMIT_CODE = "20030013"
 CAPACITY_RETRY_SECONDS = 180
 CSV_PATH = ROOT / "output" / "全部上传规则.csv"
@@ -73,10 +75,14 @@ def toolkit_debug_browser(playwright, profile):
     return None
 
 
+def is_erp_location(parts):
+    return parts.scheme == "https" and bool(ERP_AUTHORITY.fullmatch(parts.netloc.lower()))
+
+
 def is_rules_page(url):
     parts = urlsplit(url)
     return (
-        parts.scheme == "https" and parts.hostname in ERP_HOSTS
+        is_erp_location(parts)
         and parts.path == "/index.html" and parts.fragment.startswith("/stock/new_rule/")
     )
 
@@ -137,8 +143,7 @@ def open_browser(profile=None, announce=print):
 def matches_request(response, path):
     url = urlsplit(response.url)
     return (
-        url.scheme == "https"
-        and url.hostname in ERP_HOSTS
+        is_erp_location(url)
         and url.path == path
         and response.request.method == "POST"
     )
@@ -174,6 +179,8 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
     tried_cookie_hosts = set()
     tried_saved_login = False
     announced_login = False
+    redirects = 0
+    next_navigation = 0
     deadline = time.monotonic() + 180
     page.on("response", on_response)
     try:
@@ -184,8 +191,8 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
             page.goto(RULES_URL, wait_until="domcontentloaded", timeout=30_000)
         while time.monotonic() < deadline:
             parts = urlsplit(page.url)
-            if parts.scheme == "https" and parts.hostname in ERP_HOSTS:
-                if parts.fragment.startswith("/stock/new_rule/"):
+            if is_erp_location(parts):
+                if is_rules_page(page.url):
                     list_status = list_status_by_host.get(parts.hostname)
                     if heading.is_visible():
                         if list_status is None:
@@ -243,8 +250,13 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
                     if not announced_login:
                         announce("请在快麦专用 Chrome 中完成登录或验证码。")
                         announced_login = True
-                elif parts.path == "/index.html" and not parts.fragment.startswith("/stock/new_rule/"):
+                elif parts.path in ("", "/", "/index.html") and not is_rules_page(page.url) and time.monotonic() >= next_navigation:
+                    if redirects >= 3:
+                        raise RuntimeError(f"快麦反复跳回首页（{parts.hostname}），请核对库存上传规则权限。")
+                    redirects += 1
+                    announce(f"正在进入库存上传规则（{parts.hostname}）")
                     page.goto(f"https://{parts.hostname}{RULES_ROUTE}", wait_until="domcontentloaded")
+                    next_navigation = time.monotonic() + 3
             else:
                 report(parts, "outside")
             page.wait_for_timeout(500)
@@ -340,20 +352,23 @@ def export_rules(rules, output=CSV_PATH):
         Path(temp).unlink(missing_ok=True)
 
 
-def catalog_fingerprint(rules, url):
-    payload = [urlsplit(url).hostname, [asdict(rule) for rule in rules]]
+def catalog_fingerprint(rules, url, *, legacy_host=None):
+    if not is_erp_location(urlsplit(url)):
+        raise RuntimeError("无法核对快麦规则所在站点。")
+    payload = [legacy_host or "kuaimai-erp", [asdict(rule) for rule in rules]]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def session_fingerprint(page):
+def read_account(page):
     origin = urlsplit(page.url)
-    if origin.scheme != "https" or origin.hostname not in ERP_HOSTS or origin.path != "/index.html":
+    if not is_erp_location(origin) or origin.path != "/index.html":
         raise RuntimeError("快麦登录已失效或页面已离开，请重新读取规则。")
     # Ask the ERP for the authenticated account. Browser cookies can rotate
     # during a valid session. Only the identifiers leave the page context.
     try:
         account = page.evaluate("""
-            async endpoint => {
+            async ({endpoint, origin}) => {
+                if (location.origin !== origin) return null;
                 const response = await fetch(endpoint, {
                     cache: 'no-store', mode: 'same-origin', credentials: 'same-origin',
                     redirect: 'error', signal: AbortSignal.timeout(8000),
@@ -367,12 +382,34 @@ def session_fingerprint(page):
                 if (result !== 1 || !positiveId(data?.companyId) || !positiveId(data?.id)) return null;
                 return [String(data.companyId), String(data.id)];
             }
-        """, ACCOUNT_REQUEST)
+        """, {"endpoint": ACCOUNT_REQUEST, "origin": f"https://{origin.hostname}"})
     except Error:
         raise RuntimeError("暂时无法从快麦核对当前账号，已暂停提交。请重新读取规则。") from None
     if account is None:
         raise RuntimeError("快麦未返回有效的账号信息，已暂停提交。请重新读取规则并确认登录。")
-    return ACCOUNT_FINGERPRINT_PREFIX + hashlib.sha256(json.dumps([origin.hostname, *account]).encode()).hexdigest()
+    return account
+
+
+def account_fingerprint(account, *, legacy_host=None):
+    # ERP shards can rotate between runs. Bind to the company and user across shards.
+    prefix = LEGACY_ACCOUNT_PREFIX if legacy_host else ACCOUNT_FINGERPRINT_PREFIX
+    payload = [legacy_host, *account] if legacy_host else account
+    return prefix + hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
+def session_fingerprint(page):
+    return account_fingerprint(read_account(page))
+
+
+def verify_approval(account, rules, url, expected_session, expected_catalog):
+    # Old schedules hashed the initial host into both approvals. Verify the same pair.
+    hosts = LEGACY_HOSTS if expected_session.startswith(LEGACY_ACCOUNT_PREFIX) else (None,)
+    for host in hosts:
+        if account_fingerprint(account, legacy_host=host) == expected_session:
+            if catalog_fingerprint(rules, url, legacy_host=host) != expected_catalog:
+                raise RuntimeError("快麦规则清单已变化，本批未提交。请刷新清单后重新选择。")
+            return
+    raise RuntimeError("快麦账号与上次核对记录不一致，本批未提交。请重新读取规则并确认当前账号。")
 
 
 def rule_identity(rule):

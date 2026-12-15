@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -21,11 +22,7 @@ MACOS_CHROME_EXECUTABLE = Path(
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 )
 ERP_HOME = "https://erpa.superboss.cc/index.html"
-ERP_ORIGINS = (
-    "https://erpa.superboss.cc",
-    "https://erp.superboss.cc",
-    "https://viperp.superboss.cc",
-)
+ERP_ORIGIN_PATTERN = r"^https://(?:vip)?erp[a-z]?[0-9]*\.superboss\.cc$"
 DEBUG_PORT = 9229
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 RETRYABLE_CDP_NAVIGATION_ERRORS = (
@@ -288,19 +285,18 @@ def _close_extra_page_targets(
 
 
 def _erp_page_target(targets: list[dict[str, Any]]) -> dict[str, Any] | None:
-    for origin in ERP_ORIGINS:
-        target = next(
-            (
-                item
-                for item in targets
-                if item.get("type") == "page"
-                and item.get("url", "").startswith(origin + "/")
-            ),
-            None,
-        )
-        if target is not None:
-            return target
-    return None
+    login = None
+    for item in targets:
+        if item.get("type") != "page":
+            continue
+        parts = urlparse(item.get("url", ""))
+        if not re.fullmatch(ERP_ORIGIN_PATTERN, f"{parts.scheme}://{parts.netloc.lower()}"):
+            continue
+        if parts.path != "/login.html":
+            return item
+        if login is None:
+            login = item
+    return login
 
 
 def _is_retryable_navigation_error(error: RuntimeError) -> bool:
@@ -371,7 +367,7 @@ class ChromeErpSession:
                     "returnByValue": True,
                 },
             )
-            if location.get("result", {}).get("value") in ERP_ORIGINS:
+            if re.fullmatch(ERP_ORIGIN_PATTERN, location.get("result", {}).get("value") or ""):
                 break
             time.sleep(0.25)
         else:
@@ -434,11 +430,15 @@ class ChromeErpSession:
         (async () => {{
           try {{
             const requestUrl = new URL({json.dumps(url)}, location.href);
-            // Login redirects to viperp.superboss.cc; keep the API request same-origin.
+            if (!new RegExp({json.dumps(ERP_ORIGIN_PATTERN)}).test(location.origin)) {{
+              throw Error('快麦登录站点已变化，请重新登录');
+            }}
             requestUrl.protocol = location.protocol;
             requestUrl.host = location.host;
             const response = await fetch(requestUrl.href, {{
               method: 'POST',
+              mode: 'same-origin',
+              redirect: 'error',
               credentials: 'include',
               headers: {json.dumps(headers)},
               body: {json.dumps(body)}

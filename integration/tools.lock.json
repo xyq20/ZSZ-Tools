@@ -37,12 +37,12 @@
     },
     "monthly": {
       "source": "../1.快麦excel导入脚本",
-      "commit": "aecb477529517c3dd2327fa8638452b82e441e83",
+      "commit": "0deea3c9358b20afa93656fef685aace9533bc06",
       "dirty": true,
       "files": {
         "chrome_erp_session.py": {
           "target": "business/monthly-python/chrome_erp_session.py",
-          "sha256": "161d696ec517d40a26dec63f1f76ba57dc2c72cfb0008860e84b9a4b5f73fbe7"
+          "sha256": "a52037c6827e537bcda1a2f52a3c3112e077ae1e22682726ebdc7c4a20f7e64a"
         },
         "erp_excel_sync.py": {
           "target": "business/monthly-python/erp_excel_sync.py",
@@ -291,12 +291,12 @@
     },
     "return-rate": {
       "source": "../../../Documents/ChatGPT/退货率（双姐）",
-      "commit": "714f1e8b9a13bddcf1b5afd719d6347c951b12a0",
+      "commit": "5ab958bc0a3571ed21299084994d124bac18dfa2",
       "dirty": false,
       "files": {
         "return_report.py": {
           "target": "business/return-rate-python/return_report.py",
-          "sha256": "642edec800c300dc0abef3edd176c2f8128d9446322deed33568a0a5d4ff5874"
+          "sha256": "0a4d05719a5a5f68a5bc939a5715767172c4d45258091d6ee396964217b476e8"
         },
         "report-query.json": {
           "target": "business/return-rate-python/report-query.json",
@@ -310,16 +310,16 @@
     },
     "erp-stock-rules": {
       "source": "../../../Documents/ChatGPT/上传库存规则批量点击（谭）",
-      "commit": "68f38031c7b9d147217212356e3770c6ffb89cf6",
+      "commit": "31fd71adf5a4cb92d9e2734c8598dbc2ff5b0598",
       "dirty": false,
       "files": {
         "upload_rules.py": {
           "target": "business/erp-stock-rules-python/upload_rules.py",
-          "sha256": "052110ae2f951b11c3e1e50ac94f6c25b544c4ad81d5237ce89d66881d31d766"
+          "sha256": "2a2773efa6c527ba7346eb86e2de5cecbc7cf72e7d0c2246e3ba7f7eb5a305a9"
         },
         "toolbox_bridge.py": {
           "target": "business/erp-stock-rules-python/bridge.py",
-          "sha256": "e8d1e1aaccf67cf09c521db71256e3b2e2daa9da23849a501bc46d53bab83b9f"
+          "sha256": "6a5640cf44a2211eee48552baa150fd7c1cdea0e68ff128d986414002d954358"
         }
       }
     }

@@ -3,7 +3,8 @@ const prices=require('./prices.cjs');const reports=require('./reports.cjs');
 const {createLoginState}=require('./login-state.cjs');
 const {centerWorkbook}=require('./workbook-style.cjs');
 const {createMonthlyTool}=require('./monthly.cjs');
-const {requestInErpPage,validatePayload}=require('./erp-page.cjs');
+const {requestInErpPage,validatePayload,waitForPage}=require('./erp-page.cjs');
+const {SCM_ORIGIN}=require('./kuaimai-origins.cjs');
 const {restoreWindow,bindLoginWindow}=require('./windows.cjs');
 const {AsyncLocalStorage}=require('node:async_hooks');
 const {toolOf,createRedactor,createActivity,createDiagnostics,registerReadOnly,erpPageEvidence}=require('./diagnostics.cjs');
@@ -25,17 +26,16 @@ function setupBusiness(win,app){
   if(!win.isDestroyed())win.webContents.send('business-busy',running);
  }
  const loginState=createLoginState({directory:path.join(app.getPath('userData'),'login-state'),sessions:erpSessions,encryption:safeStorage,onError:message=>{progress('price',message);progress('report',message);progress('monthly',message);}});
- // The overview and updater do not need ERP credentials. Opening them must
- // not wait for a macOS Keychain prompt before the main window is ready.
- let loginReady = process.platform === 'darwin' ? null : loginState.restore();
+ // On Mac rely on the browser partitions without opening the system Keychain.
+ const loginReady = process.platform === 'darwin' ? null : loginState.restore();
  function ensureLoginReady() {
-  return loginReady ??= loginState.restore();
+  return loginReady;
  }
  async function request(tool,route,body){
   await ensureLoginReady();
   await new Promise(r=>setTimeout(r,tool==='price'?150:tool==='monthly'?1800:0));
   if(tool==='monthly'||tool==='report')return requestInErpPage(await loginWindow(tool,false),route,body);
-  const origin=origins[tool];
+  const origin=await waitForPage(await loginWindow('price',false),SCM_ORIGIN);
   const headers={'Content-Type':'application/json','Origin':origin,'Referer':origin+'/'};
   const response=await sessions[tool].fetch(origin+route,{credentials:'include',method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.timeout(45000)});
   if(!response.ok)throw Error(`接口 HTTP ${response.status}，请确认登录和权限`);
@@ -82,7 +82,7 @@ function setupBusiness(win,app){
   const w=new BrowserWindow({title:tool==='price'?'登录快麦通':tool==='monthly'?'总表（双姐）· 登录快麦 ERP':'登录快麦 ERP',width:1100,height:780,show,webPreferences:{backgroundThrottling:false,session:sessions[tool],nodeIntegration:false,contextIsolation:true,sandbox:true}});loginWindows.set(tool,w);bindLoginWindow(w,win);
   // Remote login has no preload or desktop IPC access.
   w.webContents.setWindowOpenHandler(({url})=>{try{if(new URL(url).protocol==='https:')w.loadURL(url).catch(()=>{});}catch{}return {action:'deny'};});
-  w.webContents.on('will-navigate',(e,url)=>{if(!url.startsWith('https://'))e.preventDefault();});w.on('closed',()=>{loginWindows.delete(tool);loginState.flush();});
+  w.webContents.on('will-navigate',(e,url)=>{if(!url.startsWith('https://'))e.preventDefault();});w.on('closed',()=>{loginWindows.delete(tool);if(loginReady)loginState.flush();});
   await w.loadURL(origins[tool]+(tool==='price'?'/supplier/prod/center':tool==='monthly'?'/index.html':'/index.html#/report/dynamic/?reportId=67951')).catch(error=>{if(error.errno!==-3&&error.code!=='ERR_ABORTED')throw Error('登录页未能加载，请检查网络后重试');});return w;
  }
  handle('business-login',async tool=>{await loginWindow(tool);return {message:'请在登录窗口完成登录，返回工具箱即可查询；可以最小化或关闭登录窗口。'};});
