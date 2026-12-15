@@ -12,7 +12,6 @@ const delta=require('./delta-update.cjs');
 const {setTimeout:delay}=require('node:timers/promises');
 const {fetchManifest,evaluateManifest,newer}=require('../updater.cjs');
 const REPO='/xyq20/ZSZ-Tools/releases/download/';
-const mb=bytes=>(bytes/1024/1024).toFixed(1)+' MB';
 const sha256=data=>crypto.createHash('sha256').update(data).digest('hex');
 const newToken=()=>crypto.randomBytes(16).toString('hex');
 const FULL_FILE={'mac-hot':'installer.dmg','windows-hot':'payload.zip','windows-full':'installer.exe'};
@@ -168,36 +167,58 @@ function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.
    for(const name of ['delta-blobs','delta.json'])await fs.rm(path.join(folder,name),{recursive:true,force:true}).catch(()=>{});
   }
  }
+ // 每个阶段按实际完成量推进总进度，文件校验并封存后才到 100%。
+ function deltaProgress(signal){
+  const assemblyEnd=platform==='win32'?93:99;
+  const stages={
+   manifest:[0,5,'正在读取增量清单…'],
+   compare:[5,30,'正在比对本机文件…'],
+   cache:[30,35,'正在检查已下载的数据…'],
+   transfer:[35,65,'正在下载并校验更新数据…'],
+   assemble:[65,assemblyEnd,'正在写入并校验新版文件…'],
+   warmup:[93,99,'正在预读 Windows 启动文件…'],
+   verify:[99,99,'正在核对新版程序…'],
+  };
+  let lastShown=0;
+  return (phase,completed,count)=>{
+   if(signal.aborted)return;
+   const now=Date.now();
+   if(state.phase===phase && state.completed>0 && completed<count && now-lastShown<100)return;
+   lastShown=now;
+   const [start,end,message]=stages[phase];
+   const percent=count?start+Math.floor((end-start)*completed/count):start;
+   const transfer=phase==='transfer'?{bytes:completed,total:count}:{};
+   emit({phase,completed,count,percent,message,...transfer});
+  };
+ }
  // 只下载本机缺少的数据，在暂存位置拼出新版；返回 null 以外的结果即可直接重启更新。
  async function viaDelta(appRoot,signal){
   const manifestFile=path.join(directory,'delta.json');
-  emit({network:await getNetworkRoute(info.delta.download),message:'正在比对新版与本机已安装的文件，计算需要下载的部分…'});
+  const report=deltaProgress(signal);
+  report('manifest',0,info.delta.size);
+  emit({network:await getNetworkRoute(info.delta.download)});
   // 清单只读取一次：用校验通过的这份内容解析，校验之后文件再被替换也不受影响。
   const verified=data=>data&&sha256(data)===info.delta.sha256?data:null;
   let data=verified(await delta.readExpected(manifestFile,info.delta.size));
   if(!data){
-   await downloader(info.delta,manifestFile,{signal});
+   await downloader(info.delta,manifestFile,{signal,onProgress:(bytes,total)=>report('manifest',bytes,total)});
    data=verified(await delta.readExpected(manifestFile,info.delta.size));
    if(!data)throw Error('增量清单校验失败');
   }
   signal.throwIfAborted();
   const manifest=delta.validateManifest(JSON.parse(data.toString('utf8')),{version:info.latest,platform,arch});
   const cacheDir=path.join(directory,'delta-blobs');
-  const plan=await delta.planDelta({manifest,currentRoot:appRoot,cacheDir,signal});
+  const plan=await delta.planDelta({manifest,currentRoot:appRoot,cacheDir,signal,onProgress:report});
   signal.throwIfAborted();
   // 变化超过完整包一半时，直接下载完整包更省事。
   if(plan.bytes>info.size/2)throw Object.assign(Error('本次更新变化较大'),{large:true});
-  emit({status:'downloading',mode:'delta',percent:plan.bytes?0:100,bytes:0,total:plan.bytes,
-   message:`正在增量下载 v${info.latest}，只下载变化的部分（${mb(plan.bytes)}，完整包 ${mb(info.size)}），可以关闭此窗口继续工作。`});
-  let shown=0;
-  await delta.fetchBlobs({plan,platform,arch,cacheDir,getRange,signal,onProgress:(bytes,total)=>{
-   if(Date.now()-shown<100&&bytes<total)return;
-   shown=Date.now();emit({percent:Math.floor(bytes/total*100),bytes,total});
-  }});
+  report('transfer',0,plan.bytes);
+  await delta.fetchBlobs({plan,platform,arch,cacheDir,getRange,signal,
+   onProgress:(bytes,total)=>report('transfer',bytes,total)});
   signal.throwIfAborted();
-  emit({status:'preparing',percent:100,message:'正在后台准备新版。可以关闭此窗口，继续使用工具箱。'});
+  emit({status:'preparing',phase:'assemble',completed:0,count:0,percent:65,message:'正在准备新版文件…'});
   return prepareFromDelta({platform,manifest,plan,executable:app.getPath('exe'),current:app.getVersion(),
-   version:info.latest,resources:process.resourcesPath,token,signal});
+   version:info.latest,resources:process.resourcesPath,token,signal,onProgress:report});
  }
  // cached：完整安装包已在本机且校验通过。
  async function viaFull(signal,cached){
@@ -247,7 +268,7 @@ function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.
     controller=new AbortController();
     const {signal}=controller;
     // 增量方式在比对完本机文件之前还不知道要下载多少，先不显示大小。
-    emit({status:'downloading',percent:0,bytes:0,total:info.delta?null:info.size,fullSize:info.size,network:null,mode:info.delta?'delta':'full',message:''});
+    emit({status:'downloading',phase:null,percent:0,bytes:0,total:info.delta?null:info.size,fullSize:info.size,network:null,mode:info.delta?'delta':'full',message:''});
     try{
      await discard();
      await fs.mkdir(directory,{recursive:true,mode:0o700});
@@ -264,7 +285,7 @@ function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.
       catch(error){
        if(signal.aborted||ENVIRONMENT_ERRORS.has(error.code))throw error;
        await discard();
-       emit({status:'downloading',mode:'full',percent:0,bytes:0,total:info.size,
+       emit({status:'downloading',mode:'full',phase:null,percent:0,bytes:0,total:info.size,
         message:(error.large?'本次更新变化较大，':'增量更新未完成（'+error.message+'），')+'正在改为下载完整安装包，可以关闭此窗口继续工作。'});
       }
      }
@@ -276,12 +297,12 @@ function createUpdater({app,manifestUrl,business,notify=()=>{},platform=process.
       await fs.rm(path.join(directory,'delta-blobs'),{recursive:true,force:true}).catch(()=>{});
      }
      signal.throwIfAborted();
-     return emit({status:'downloaded',percent:100,message:prepared?
+     return emit({status:'downloaded',phase:null,percent:100,message:prepared?
       '新版已准备好。保存当前工作后，点击「重启更新」即可打开新版。':
       '此版本提供完整安装包。重启后将执行安装，完成后自动打开工具箱。'});
     }catch(error){
      await discard();
-     return emit({status:'available',message:signal.aborted?'下载已取消，可重新准备更新。':error.message,percent:0});
+     return emit({status:'available',phase:null,message:signal.aborted?'下载已取消，可重新准备更新。':error.message,percent:0});
     }finally{controller=null;}
    });
   },

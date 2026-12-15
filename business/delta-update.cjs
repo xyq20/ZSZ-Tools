@@ -233,10 +233,12 @@ async function createDelta({version,platform,arch,rootMode=0o755,items,previous=
 }
 
 // 比对本机已安装的版本：记录每个可复用数据块在本机的位置，并算出需要下载的分段。
-async function planDelta({manifest,currentRoot,cacheDir,signal,gap=256*1024,limit=16*1024*1024}){
+async function planDelta({manifest,currentRoot,cacheDir,signal,onProgress=()=>{},gap=256*1024,limit=16*1024*1024}){
  const sources=new Map();
- for(const entry of manifest.entries){
-  if(entry.type!=='file'||!entry.size)continue;
+ const files=manifest.entries.filter(entry=>entry.type==='file'&&entry.size);
+ let compared=0;
+ onProgress('compare',0,files.length);
+ for(const entry of files){
   signal?.throwIfAborted();
   const file=inside(currentRoot,entry.path);
   try{
@@ -254,6 +256,8 @@ async function planDelta({manifest,currentRoot,cacheDir,signal,gap=256*1024,limi
   }catch(error){
    // 本机文件不存在或读不到时，改为下载这部分数据。
    if(signal?.aborted||typeof error?.code!=='string')throw error;
+  }finally{
+   onProgress('compare',++compared,files.length);
   }
  }
  const needed=new Map();
@@ -261,11 +265,14 @@ async function planDelta({manifest,currentRoot,cacheDir,signal,gap=256*1024,limi
   if(entry.type!=='file')continue;
   for(const [hash] of pieces(entry))if(!sources.has(hash)&&!needed.has(hash))needed.set(hash,manifest.blobs[hash]);
  }
- let cached=0;
+ let cached=0,checked=0;
+ const cacheCount=needed.size;
+ onProgress('cache',0,cacheCount);
  for(const [hash,blob] of needed){
   signal?.throwIfAborted();
   const file=path.join(cacheDir,hash),data=await readExpected(file,blob.size);
   if(data&&sha256(data)===hash){sources.set(hash,{file,offset:0,size:blob.size});needed.delete(hash);cached+=blob.size;}
+  onProgress('cache',++checked,cacheCount);
  }
  const byRelease=new Map();
  for(const [hash,blob] of needed){if(!byRelease.has(blob.release))byRelease.set(blob.release,[]);byRelease.get(blob.release).push({hash,...blob});}
@@ -369,8 +376,11 @@ async function assembleTree(options){
  }
 }
 
-async function populateTree({manifest,plan,staged,platform,signal}){
+async function populateTree({manifest,plan,staged,platform,signal,onProgress=()=>{}}){
  const handles={file:null,handle:null};
+ const count=manifest.entries.filter(entry=>entry.type==='file').length;
+ let completed=0;
+ onProgress('assemble',0,count);
  try{
   for(const entry of manifest.entries){
    signal?.throwIfAborted();
@@ -387,6 +397,7 @@ async function populateTree({manifest,plan,staged,platform,signal}){
     }
    }finally{await output.close();}
    if(written!==entry.size||hash.digest('hex')!==entry.sha256)throw Error('拼装后的文件校验失败：'+entry.path);
+   onProgress('assemble',++completed,count);
   }
  }finally{await handles.handle?.close();}
  if(platform!=='win32'){

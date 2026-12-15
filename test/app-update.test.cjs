@@ -326,8 +326,10 @@ async function installedRelease(t,platform,{identity='0.4.19'}={}){
  const calls={full:0,prepare:0},prior=Object.getOwnPropertyDescriptor(process,'resourcesPath');
  process.resourcesPath=path.join(oldRoot,mac?'Contents/Resources':'resources');
  t.after(()=>{if(prior)Object.defineProperty(process,'resourcesPath',prior);else delete process.resourcesPath;});
+ const updates=[];
  let launched=null;
  const updater=createUpdater({
+  notify:state=>updates.push(state),
   app:{isPackaged:true,getVersion:()=>'0.4.18',getPath:k=>k==='exe'?path.join(oldRoot,mac?'Contents/MacOS/钊叔工具箱':'钊叔工具箱.exe'):dir,quit:()=>{}},
   business:{isBusy:()=>false,beginUpdate(){},endUpdate(){},flushLogin:async()=>{}},
   platform,arch,fetchRelease:async()=>release,
@@ -349,7 +351,7 @@ async function installedRelease(t,platform,{identity='0.4.19'}={}){
   const names=await fs.readdir(parent).catch(()=>[]);
   return names.filter(entry=>mac?/^\.toolkit-update-[a-f0-9]{32}\.app$/.test(entry):/^0\.4\.19-[a-f0-9]{32}$/.test(entry)).map(entry=>path.join(parent,entry));
  };
- return {updater,calls,contents,staged,oldRoot,newRoot,launched:()=>launched};
+ return {updater,calls,contents,staged,oldRoot,newRoot,updates,launched:()=>launched};
 }
 
 for(const platform of ['darwin','win32']){
@@ -359,6 +361,17 @@ for(const platform of ['darwin','win32']){
   await fixture.updater.check();
   const done=await fixture.updater.download();
   assert.equal(done.status,'downloaded',done.message);assert.equal(done.mode,'delta');
+  const progress=fixture.updates.filter(state=>['downloading','preparing'].includes(state.status));
+  for(const stage of ['manifest','compare','transfer','assemble','verify']){
+   assert.ok(progress.some(state=>state.phase===stage),'missing update progress: '+stage);
+  }
+  if(platform==='win32')assert.ok(progress.some(state=>state.phase==='warmup'&&state.completed>0));
+  for(const phase of ['compare','assemble']){
+   assert.ok(progress.some(state=>state.phase===phase&&state.completed>0&&state.completed<state.count));
+  }
+  assert.ok(progress.every((state,i)=>state.percent<100 && (!i||state.percent>=progress[i-1].percent)));
+  assert.equal(done.percent,100);
+  assert.equal(done.phase,null);
   assert.deepEqual(fixture.calls,{full:0,prepare:0});
   const [staged,...extra]=await fixture.staged();
   assert(staged&&!extra.length);

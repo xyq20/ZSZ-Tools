@@ -104,7 +104,19 @@ const installButton=document.getElementById('install-update');
 const cancelUpdateButton=document.getElementById('cancel-update');
 const updateStatus=document.getElementById('update-status');
 let updateNotesVersion=null;
-const updateSize=value=>(Number(value||0)/1024/1024).toFixed(1)+' MB';
+const updateSize=value=>value<1024?value+' B':value<1024*1024?(value/1024).toFixed(1)+' KB':(value/1024/1024).toFixed(1)+' MB';
+function updateDetail(r){
+ if(r.phase==='compare'||r.phase==='assemble'||r.phase==='warmup'){
+  return r.count?r.completed+' / '+r.count+' 个文件':'';
+ }
+ if(r.phase==='cache')return r.count?r.completed+' / '+r.count+' 个数据块':'';
+ if(r.phase==='manifest')return updateSize(r.completed)+' / '+updateSize(r.count);
+ if(r.phase==='verify')return '';
+ const total=r.mode==='delta'?r.total:r.total??r.size;
+ if(!Number.isFinite(total))return '';
+ if(r.mode==='delta'&&total===0)return '已复用本机数据';
+ return updateSize(r.status==='downloading'?r.bytes:total)+' / '+updateSize(total);
+}
 window.desktop?.getVersion().then(v=>document.getElementById('app-version').textContent='v'+v+' · 桌面版').catch(()=>{});
 const updateDialog=document.getElementById('update-dialog');
 document.getElementById('close-update').addEventListener('click',()=>updateDialog.close());
@@ -117,20 +129,24 @@ function renderUpdate(r){
  if(updateNotesVersion!==r.latest){notesDetails.open=false;updateNotesVersion=r.latest;}
  const progressVisible=['downloading','preparing','downloaded','installing'].includes(r.status);
  document.getElementById('update-download-progress').hidden=!progressVisible;
- const percent=r.status==='downloading'?Math.min(100,Math.max(0,Number(r.percent)||0)):100;
+ const incremental=r.mode==='delta'&&['downloading','preparing'].includes(r.status);
+ const indeterminate=r.status==='preparing'&&!incremental;
+ const percent=Math.min(100,Math.max(0,Number(r.percent)||0));
  const bar=document.getElementById('update-progress-bar');
- if(r.status==='preparing')bar.removeAttribute('value');else bar.value=percent;
- document.getElementById('update-percent').textContent=r.status==='preparing'?'':percent+'%';
- document.getElementById('update-progress-label').textContent=r.status==='preparing'?'正在准备新版':r.status==='downloaded'?'更新已就绪':r.status==='installing'?'正在重启':'下载进度';
- const total=r.mode==='delta'?r.total:Number.isFinite(r.total)?r.total:r.size,transferred=r.status==='downloading'?r.bytes:total;
+ if(indeterminate)bar.removeAttribute('value');else bar.value=percent;
+ document.getElementById('update-percent').textContent=indeterminate?'':percent+'%';
+ const labels={preparing:'正在准备新版',downloaded:'更新已就绪',installing:'正在重启'};
+ document.getElementById('update-progress-label').textContent=incremental?'增量更新总进度':labels[r.status]||'下载进度';
  const route=r.network==='system-proxy'?'系统代理':r.network==='direct'?'直连':'';
- const incremental=r.mode==='delta'&&r.fullSize?'增量，完整包 '+updateSize(r.fullSize):'';
- document.getElementById('update-transfer-detail').textContent=[Number.isFinite(total)?updateSize(transferred)+' / '+updateSize(total):'',incremental,route].filter(Boolean).join(' · ');
+ const comparison=r.mode==='delta'&&r.fullSize&&Number.isFinite(r.total)?'完整包 '+updateSize(r.fullSize):'';
+ const transfer=!incremental||r.phase==='transfer'||r.phase==='manifest';
+ document.getElementById('update-transfer-detail').textContent=[updateDetail(r),transfer&&comparison,transfer&&route].filter(Boolean).join(' · ');
  downloadButton.hidden=r.status!=='available';downloadButton.disabled=false;
  installButton.hidden=r.status!=='downloaded';installButton.disabled=false;
  cancelUpdateButton.hidden=!['downloading','preparing'].includes(r.status);
  cancelUpdateButton.textContent=r.status==='preparing'?'取消准备':'取消下载';
- checkButton.textContent=r.status==='available'?'发现新版 v'+r.latest:r.status==='downloaded'?'更新已就绪':r.status==='preparing'?'正在准备新版':r.status==='downloading'?'下载中 '+(r.percent||0)+'%':'检查更新';
+ const sidebar={available:'发现新版 v'+r.latest,downloaded:'更新已就绪',preparing:'正在准备新版',downloading:'下载中 '+percent+'%'};
+ checkButton.textContent=incremental?'增量更新 '+percent+'%':sidebar[r.status]||'检查更新';
 }
 window.desktop?.onUpdate?.(renderUpdate);
 checkButton.addEventListener('click',async()=>{

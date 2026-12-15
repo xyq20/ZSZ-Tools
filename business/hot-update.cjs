@@ -100,13 +100,16 @@ async function macPayload({file,directory,executable,version,token,signal}) {
 
 // Windows scans a new program on its first start and first file reads. Do that while preparing,
 // so the restart does not wait for the scan.
-async function warmWindows(staged,resources,signal) {
-  await exec(path.join(staged,EXE),['-e','0'],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},windowsHide:true,timeout:120000,signal}).catch(()=>{});
+async function warmWindows(staged,resources,signal,onProgress) {
   const files=(await fs.readdir(staged,{withFileTypes:true})).filter(entry=>entry.isFile()).map(entry=>path.join(staged,entry.name));
   files.push(path.join(resources,'app.asar'));
+  let completed=0;
+  onProgress?.('warmup',0,files.length);
+  await exec(path.join(staged,EXE),['-e','0'],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},windowsHide:true,timeout:120000,signal}).catch(()=>{});
   for(const file of files){
     signal.throwIfAborted();
     await pipeline(physicalStream.createReadStream(file),new Writable({write(chunk,encoding,done){done();}})).catch(()=>{});
+    onProgress?.('warmup',++completed,files.length);
   }
   signal.throwIfAborted();
 }
@@ -126,11 +129,11 @@ async function windowsPayload({file,executable,current,version,token,signal,reso
   }
 }
 
-async function finishWindows({staged,previousActive,resources,version,signal}) {
+async function finishWindows({staged,previousActive,resources,version,signal,onProgress}) {
   const next=path.join(staged,'resources');
   const metadata=await asarPackage(path.join(next,'app.asar'));
   if(metadata.name!=='team-toolkit'||metadata.version!==version)throw Error('更新包中的应用身份或版本不匹配');
-  await warmWindows(staged,next,signal);
+  await warmWindows(staged,next,signal,onProgress);
   // Local defaults belong to this installation; the public payload does not carry them.
   const defaults='taobao-reminders-defaults.json';
   try{await fs.copyFile(path.join(resources,defaults),path.join(next,defaults),require('node:fs').constants.COPYFILE_EXCL);}
@@ -165,7 +168,7 @@ async function prepareHot(options) {
 }
 
 // 增量更新：在与完整包相同的暂存位置，用本机文件和已校验的下载数据拼出新版，之后沿用同一套切换与回滚。
-async function prepareDelta({platform,manifest,plan,executable,current,version,token,signal,resources}) {
+async function prepareDelta({platform,manifest,plan,executable,current,version,token,signal,resources,onProgress}) {
   let staged,target=null,previousActive=null;
   if(platform==='win32'){
     const store=await prepareStore(executable,current);
@@ -175,11 +178,12 @@ async function prepareDelta({platform,manifest,plan,executable,current,version,t
     target=macTarget(executable);
     staged=path.join(path.dirname(target),'.toolkit-update-'+token+'.app');
   }
-  await assembleTree({manifest,plan,staged,platform,signal});
+  await assembleTree({manifest,plan,staged,platform,signal,onProgress});
   try{
     let prepared;
-    if(platform==='win32')prepared=await finishWindows({staged,previousActive,resources,version,signal});
-    else{await checkMacIdentity(staged,version,signal);prepared=macPrepared(target,staged);}
+    if(platform==='win32')prepared=await finishWindows({staged,previousActive,resources,version,signal,onProgress});
+    onProgress?.('verify',0,0);
+    if(platform!=='win32'){await checkMacIdentity(staged,version,signal);prepared=macPrepared(target,staged);}
     return await seal(prepared,{platform,resources,signal});
   }catch(error){
     await abandon(staged);
