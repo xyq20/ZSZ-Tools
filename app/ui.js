@@ -146,7 +146,8 @@ installButton.addEventListener('click',async()=>{installButton.disabled=true;try
 let hasSycmBook=false,hasSycmResult=false;
 let hasTaobaoFolder=false,taobaoReady=false;
 let independentReminder=false;
-let soutuDirectory=false,soutuReady=false;
+let soutuDirectory=false;
+let soutuReview;
 let soutuStyles=[];
 let soutuPublishBlock='';
 let hasReturnRateResult=false;
@@ -633,7 +634,7 @@ function renderSoutuBatch({ operation, count, total, stage, rows }, message) {
   progress.setAttribute('aria-valuetext', tally);
   soutuField('batch-detail').textContent = message;
   if (rows) updateSoutuRows(rows);
-  tickSoutuBatch();
+  if (soutuBatchTimer) tickSoutuBatch();
   if (!active) stopSoutuBatchTimer();
   panel.hidden = false;
 }
@@ -672,6 +673,24 @@ function soutuGroupStatus({ key, label, issue, result }) {
     .filter(Boolean).join(' · ');
 }
 
+function selectedSoutuGroups() {
+  return soutuStyles.filter(style => style.selected.checked).flatMap(({ groups }) =>
+    groups.filter(group => !group.issue).map(({ key, item }) => ({ key, itemId: item.value.trim() })));
+}
+
+function soutuSelectionStatus() {
+  const selection = selectedSoutuGroups();
+  if (!soutuReview) return { reason: soutuPublishBlock || (selection.length
+    ? '请先核对所选商品。' : '勾选待办款式并核对通过后即可发布。') };
+  if (!selection.length) return { reason: '请勾选要发布的款式。' };
+  if (selection.some(({ key, itemId }) => soutuReview.inputs.get(key) !== itemId)) {
+    return { reason: '新增了未核对的款式或修改了商品 ID，请重新核对所选商品。' };
+  }
+  const matched = selection.filter(({ key }) => soutuReview.passed.has(key)).length;
+  if (!matched) return { reason: '所选款式中没有核对通过的分组。' };
+  return { matched, total: selection.length };
+}
+
 function refreshSoutuActions() {
   const locked = busy || Boolean(currentTask);
   const valid = soutuStyles.filter(({ groups }) => groups.some(group => !group.issue));
@@ -686,18 +705,18 @@ function refreshSoutuActions() {
   soutuField('scan').disabled = locked || !soutuDirectory;
   soutuField('plan').disabled = locked || !count;
   const publish = soutuField('publish');
-  publish.disabled = locked || !soutuReady;
+  const { reason } = soutuSelectionStatus();
+  publish.disabled = locked || Boolean(reason);
   const hint = soutuField('publish-hint');
   hint.hidden = !soutuDirectory || !publish.disabled;
-  hint.textContent = locked ? '任务执行中，完成后可继续。' :
-    soutuPublishBlock || (count ? '请先核对所选商品。' : '勾选待办款式并核对通过后即可发布。');
+  hint.textContent = locked ? '任务执行中，完成后可继续。' : reason || '';
   soutuField('archive').disabled = locked || !soutuDirectory;
 }
 
 function renderSoutuFolder(result) {
   if (!result) return;
   soutuDirectory = true;
-  soutuReady = false;
+  soutuReview = null;
   soutuPublishBlock = '';
   const rows = soutuField('rows');
   rows.replaceChildren();
@@ -762,9 +781,18 @@ function renderSoutuHistory(records) {
   ]));
 }
 
-function invalidateSoutuReview() {
-  if (soutuReady) soutuPublishBlock = '勾选或商品 ID 已更改，请重新核对所选商品。';
-  soutuReady = false;
+function refreshSoutuSelection() {
+  if (soutuReview) {
+    const { matched, total, reason } = soutuSelectionStatus();
+    if (reason) {
+      soutuField('batch').hidden = true;
+    } else {
+      const stage = matched === total ? 'done' : 'partial';
+      const message = matched === total ? `当前勾选的 ${matched} 组均已核对通过`
+        : `可发布 ${matched} 组，另有 ${total - matched} 组待核对`;
+      renderSoutuBatch({ operation: 'check', stage, count: matched, total }, message);
+    }
+  }
   refreshActions();
 }
 
@@ -772,9 +800,9 @@ soutuField('all').addEventListener('change', event => {
   for (const { selected, groups } of soutuStyles) {
     selected.checked = event.target.checked && groups.some(group => !group.issue);
   }
-  invalidateSoutuReview();
+  refreshSoutuSelection();
 });
-soutuField('rows').addEventListener('input', invalidateSoutuReview);
+soutuField('rows').addEventListener('input', refreshSoutuSelection);
 
 for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', 'resolve', 'archive']) {
   soutuField(action).addEventListener('click', () => run('taobao-soutu', async () => {
@@ -789,10 +817,9 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
       return;
     }
     if (action === 'plan') {
-      soutuReady = false;
+      soutuReview = null;
       soutuPublishBlock = '';
-      const selected = soutuStyles.filter(style => style.selected.checked).flatMap(({ groups }) =>
-        groups.filter(group => !group.issue).map(({ key, item }) => ({ key, itemId: item.value.trim() })));
+      const selected = selectedSoutuGroups();
       status.textContent = '正在核对所选商品…';
       let result;
       try {
@@ -803,8 +830,12 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
         throw error;
       }
       updateSoutuRows(result.rows);
-      soutuReady = result.ready;
-      if (!soutuReady) {
+      if (result.ready) {
+        soutuReview = {
+          inputs: new Map(selected.map(({ key, itemId }) => [key, itemId])),
+          passed: new Set(result.rows.filter(row => row.itemId).map(row => row.key)),
+        };
+      } else {
         soutuPublishBlock = result.pending ? '有发布结果待确认，请先点「核对待确认记录」。'
           : '本批暂无核对通过的组，请查看各组原因后重试或填写已核实的商品 ID。';
       }
@@ -813,14 +844,14 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
     if (action === 'publish') {
       soutuField('log').textContent = '';
       try {
-        const result = await call('taobao-soutu-publish');
+        const result = await call('taobao-soutu-publish', selectedSoutuGroups());
         if (result) {
           renderSoutuFolder(result.folder);
           status.textContent = `确认发布 ${result.completed} 组，归档 ${result.archived.length} 款。`;
           renderSoutuHistory(await call('taobao-soutu-history'));
         }
       } catch (error) {
-        soutuReady = false;
+        soutuReview = null;
         soutuPublishBlock = error.message;
         try { renderSoutuHistory(await call('taobao-soutu-history')); } catch {}
         if (soutuField('batch-detail').textContent === error.message) return;
@@ -832,7 +863,7 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
     if (action === 'history') renderSoutuHistory(result);
     else status.textContent = result.message;
     if (action === 'resolve') {
-      invalidateSoutuReview();
+      soutuReview = null;
       soutuPublishBlock = result.message;
       renderSoutuHistory(await call('taobao-soutu-history'));
     }

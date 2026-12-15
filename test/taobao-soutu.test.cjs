@@ -184,6 +184,77 @@ test('搜推核对阶段只读，并仅提交再确认且未变动的原分组',
   await tool.cleanup();
 });
 
+test('核对后取消勾选只发布仍选中的通过组，并拒绝新增分组或变更的商品 ID', async t => {
+  const source = await mkdtemp(path.join(tmpdir(), 'soutu-subset-'));
+  t.after(() => rm(source, { recursive: true, force: true }));
+  const groups = ['保留/1', '保留/2', '取消/1', '失败/1'].map(key => ({
+    key, keyword: key.split('/')[0], fingerprint: key, images: [1, 2, 3],
+  }));
+  const context = new EventEmitter();
+  context.pages = () => [{ isClosed: () => false }];
+  context.close = async () => context.emit('close');
+  let checks = 0;
+  let confirmed = false;
+  const dialogs = [];
+  const submitted = [];
+  const core = {
+    MaterialPage: class { constructor(page) { this.page = page; } async checkAccess() {} },
+    launchBrowser: async () => context,
+    scanMaterials: async () => groups,
+    readState: async () => ({}),
+    async resolveJobs(_page, jobs, options) {
+      checks++;
+      if (jobs[0].group.keyword === '失败') {
+        options.onUnmatched({ group: jobs[0].group, error: Error('图片待核对') });
+        return [];
+      }
+      return jobs.map(job => ({ ...job, itemId: '1094320322652' }));
+    },
+    productKey: group => group.key,
+    lockRuntime: async () => async () => {},
+    lockPublishSource: async () => async () => {},
+    async archivesFor(_config, _current, resolved) {
+      assert.deepEqual(resolved.map(job => job.group.key), ['保留/1', '保留/2']);
+      return new Map();
+    },
+    async runResolved({ resolved }) {
+      submitted.push(...resolved.map(job => job.group.key));
+      return { completed: resolved.length, archived: [] };
+    },
+  };
+  const tool = createTaobaoSoutuTool({
+    app: { getPath: () => source }, findBrowser: () => 'fixture', coreLoader: async () => core,
+    progress: () => {},
+    dialog: {
+      showOpenDialog: async () => ({ filePaths: [source] }),
+      async showMessageBox(_win, options) {
+        dialogs.push(options);
+        return { response: confirmed ? 1 : 0 };
+      },
+    },
+  });
+  t.after(() => tool.cleanup());
+  await tool.choose();
+  const selection = groups.map(({ key }) => ({ key, itemId: '' }));
+  assert.equal((await tool.plan(selection)).matched, 3);
+  const kept = selection.slice(0, 2);
+  await assert.rejects(tool.publish([]), /没有核对通过/);
+  await assert.rejects(tool.publish(selection.slice(-1)), /没有核对通过/);
+  await assert.rejects(tool.publish([...kept, { key: '新增/1' }]), /重新核对/);
+  await assert.rejects(tool.publish([{ ...kept[0], itemId: '1096477952101' }]), /重新核对/);
+  assert.equal(dialogs.length, 0);
+  await tool.publish(selection.slice(0, 3));
+  assert.match(dialogs[0].message, /3 组/);
+  assert.doesNotMatch(dialogs[0].detail, /待核对/);
+  assert.deepEqual(submitted, []);
+  confirmed = true;
+  await tool.publish(kept);
+  assert.match(dialogs[1].message, /2 组/);
+  assert.match(dialogs[1].detail, /1 款/);
+  assert.deepEqual(submitted, ['保留/1', '保留/2']);
+  assert.equal(checks, 3);
+});
+
 test('Mac 搜推用专用 Chrome 恢复会话，打开和退出均不访问工具箱钥匙串', {
   skip: process.platform !== 'darwin' || !require('node:fs').existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
 }, async t => {

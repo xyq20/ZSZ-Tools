@@ -215,7 +215,10 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
     }
     const rows = [...resolved.map(matchedRow), ...missing];
     const pending = Object.values(state).find(entry => entry.status === 'pending');
-    if (resolved.length && !pending) ready = { source, resolved, skipped: missing.length };
+    if (resolved.length && !pending) {
+      const inputs = new Map(jobs.map(({ group, itemId }) => [group.key, itemId ?? '']));
+      ready = { source, resolved, inputs };
+    }
     report(pending
       ? `「${pending.group}」有待确认的发布记录，请点「核对待确认记录」`
       : missing.length ? (resolved.length ? `可发布 ${resolved.length} 组，另有 ${missing.length} 组待核对`
@@ -224,9 +227,25 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
     return { rows, ready: Boolean(ready), pending: pending?.group || '', matched: resolved.length };
   }
 
-  async function publish() {
+  async function publish(selection) {
     if (!ready || ready.source !== source) throw Error('先核对本批商品。');
-    const selected = ready;
+    const batch = ready;
+    const included = new Set();
+    if (selection === undefined) {
+      for (const key of batch.inputs.keys()) included.add(key);
+    } else {
+      if (!Array.isArray(selection)) throw Error('请选择要发布的款式。');
+      for (const row of selection) {
+        if (!batch.inputs.has(row?.key) || included.has(row.key) ||
+            batch.inputs.get(row.key) !== (row.itemId ?? '')) {
+          throw Error('所选商品或商品 ID 有变化，请重新核对。');
+        }
+        included.add(row.key);
+      }
+    }
+    const resolved = batch.resolved.filter(({ group }) => included.has(group.key));
+    if (!resolved.length) throw Error('所选款式中没有核对通过的分组。');
+    const selected = { resolved, skipped: included.size - resolved.length };
     const styles = new Set(selected.resolved.map(job => job.group.keyword));
     const confirmed = await dialog.showMessageBox(win, {
       type: 'question',
@@ -237,6 +256,7 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
       cancelId: 0,
     });
     if (confirmed.response !== 1) return null;
+    if (ready !== batch) throw Error('核对结果已失效，请重新核对所选商品。');
     ready = null;
     const core = await coreLoader();
     const keys = new Set(selected.resolved.map(({ group, itemId }) => core.productKey(group, itemId)));
