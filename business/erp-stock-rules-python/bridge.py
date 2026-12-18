@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from upload_rules import (
     ACCOUNT_FINGERPRINT_PREFIX, LEGACY_ACCOUNT_PREFIX, account_fingerprint, catalog_fingerprint,
     collect_rules, export_rules, open_browser, reach_rules_page, read_account, run_batch, select_rules,
-    session_fingerprint, verify_approval,
+    session_fingerprint, verify_approval, watch_task,
 )
 
 
@@ -31,6 +31,8 @@ def report_page(details):
 
 def execute(job):
     action = job["action"]
+    if action == "watch":
+        return watch_task(job, lambda percent: send("progress", {"percent": percent}))
     if action not in {"list", "preview", "upload"}:
         raise ValueError("未知的库存规则操作。")
     if action == "upload" and (not isinstance(job.get("numbers"), list) or len(job["numbers"]) != 1):
@@ -55,7 +57,7 @@ def execute(job):
         verify_approval(account, rules, page.url, job["session"], job["fingerprint"])
         selected = select_rules(rules, job["numbers"])
         return run_batch(panel, selected, last_page, columns, action == "preview", announce,
-                         expected_session=session, on_row=report_row)
+                         expected_session=session, on_row=report_row, track=action == "upload" and job.get("track") is True)
 
 
 if __name__ == "__main__":

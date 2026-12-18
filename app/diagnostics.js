@@ -271,6 +271,7 @@ function setupDiagnostics({tools,request,toast}) {
     if (stock) {
       const label = {pending:'等待执行',running:'执行中',stopping:'即将停止',review:'待核对',cancelled:'已停止',completed:'已完成',invalid:'记录异常'};
       lines.push('','库存规则循环','状态 '+(label[stock.state]||'待确认'));
+      if (stock.next?.percent!=null) lines.push('跟进规则 '+stock.next.number+' · 任务进度 '+stock.next.percent+'% · 达到 80% 继续');
       if (stock.next?.at) lines.push([stock.next.retry?'重试':'下次执行',format(stock.next.at),
         stock.next.number && '规则编号 '+stock.next.number].filter(Boolean).join(' · '));
       if (stock.current) lines.push(`最近执行 第 ${stock.current.number} 轮 · 开始 ${format(stock.current.startedAt)}`);

@@ -18,7 +18,7 @@ function restoreSelection(file, rules) {
     return rules;
   }
   if (!Array.isArray(saved) || !saved.length) return rules;
-  const preferred = new Set(saved);
+  const preferred = new Map(saved.map((key,i)=>[key,i]));
   const counts = new Map();
   for (const rule of rules) {
     const key = ruleKey(rule);
@@ -27,7 +27,7 @@ function restoreSelection(file, rules) {
   return rules.map(rule => {
     const key = ruleKey(rule);
     return rule.manual_status === '启用' && preferred.has(key) && counts.get(key) === 1
-      ? {...rule, selected: true}
+      ? {...rule, selected: true, order:preferred.get(key)}
       : rule;
   });
 }
@@ -75,10 +75,10 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
   async function execute(job, onProgress = data => progress(data.message)) {
     const hasExisting = await fs.stat(existing).then(entry => entry.isDirectory(), () => false);
     const profile = hasExisting ? existing : path.join(root, 'chrome');
-    const cookies = await getCookies().then(chromeCookies, () => []);
+    const cookies = job.action==='watch' ? [] : await getCookies().then(chromeCookies, () => []);
     return runner(paths, {...job, profile, cookies}, data => {
       if (data.erpPage) onPage(data.erpPage);
-      if (typeof data.message === 'string') onProgress(data);
+      if (job.action === 'watch' || typeof data.message === 'string') onProgress(data);
     }, {label: '库存规则'});
   }
 
@@ -88,13 +88,31 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     return execute(job, data => publish(data.message));
   }
 
+  let cancelFile;
+  function stopWatch() {
+    if (cancelFile) writeFileSync(cancelFile,'');
+  }
+  win?.once?.('closed',stopWatch);
+  async function watch(job, onPercent) {
+    const dir = await fs.mkdtemp(path.join(root,'watch-'));
+    cancelFile = path.join(dir,'stop');
+    try {
+      if (schedule.status()?.state !== 'pending') return;
+      return await execute({...job,cancelFile}, data=>onPercent(data.percent));
+    } finally {
+      cancelFile = null;
+      await fs.rm(dir,{force:true,recursive:true});
+    }
+  }
   const schedule = createErpStockSchedule({
+    watch, stopWatch,
     file:path.join(root, 'schedule.json'), execute:uploadOne, notify:notifySchedule, now,
   });
   const describeRules = rules => rules.map(rule => `${rule.number}. ${rule.name}（优先级 ${rule.priority} · ${rule.created_at}）`).join('\n');
 
   return {
     async list() {
+      if (schedule.isChecking()) throw Error('请先停止当前任务监控。');
       catalog = null;
       catalog = await execute({action: 'list', output});
       return restoreSelection(selection, catalog.rules);
@@ -132,13 +150,15 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     async upload(numbers, value) {
       if (!catalog) throw Error('请先读取库存规则。');
       const selected = selectedRules(catalog.rules,numbers);
-      const minutes = parseInterval(value);
+      const minutes = value === 'progress' ? value : parseInterval(value);
       const prior = schedule.status();
       if (['pending','running','stopping'].includes(prior?.state)) throw Error('请先停止当前上传任务。');
       const confirmation = await dialog.showMessageBox(win, {
         type:'question', buttons:['取消','确认上传'], defaultId:0, cancelId:0,
         message:'按顺序上传所选的 ' + selected.length + ' 条规则？',
-        detail:'本次只执行一轮，第一条立即开始，之后每隔 ' + minutes + ' 分钟执行下一条。\n\n' + describeRules(selected),
+        detail:minutes==='progress'
+          ? '本次只执行一轮，第一条立即开始，当前任务达到 80% 后继续下一条。\n\n'+describeRules(selected)
+          : '本次只执行一轮，第一条立即开始，之后每隔 ' + minutes + ' 分钟执行下一条。\n\n' + describeRules(selected),
       });
       if (confirmation.response !== 1) return null;
       schedule.schedule(minutes,selected,catalog.fingerprint,catalog.session,'once');
@@ -165,12 +185,13 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     async saveSchedule(numbers, value) {
       if (!catalog) throw Error('请先读取库存规则。');
       const rules = selectedRules(catalog.rules,numbers);
-      const minutes = parseInterval(value);
+      const minutes = value === 'progress' ? value : parseInterval(value);
       const replacing = schedule.status()?.state === 'pending';
       const result = await dialog.showMessageBox(win, {
         type:'question', buttons:['取消', '启用循环'], defaultId:0, cancelId:0,
-        message:`每隔 ${minutes} 分钟上传一条，循环执行所选的 ${rules.length} 条规则？`,
+        message:minutes==='progress'?`按以下顺序循环上传 ${rules.length} 条规则？`:`每隔 ${minutes} 分钟上传一条，循环执行所选的 ${rules.length} 条规则？`,
         detail:[replacing ? '将替换当前任务，从第一条重新开始。' : '',
+          minutes==='progress'?'立即开始，当前任务达到 80% 即执行下一条，最后一条达到 80% 后回到第一条。':
           '第一条立即开始，最后一条之后按相同间隔回到第一条，直到停止。',
           '请保持电脑唤醒、工具箱运行及快麦登录。', describeRules(rules)].filter(Boolean).join('\n\n'),
       });

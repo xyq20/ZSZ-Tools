@@ -310,16 +310,16 @@
     },
     "erp-stock-rules": {
       "source": "../../../Documents/ChatGPT/上传库存规则批量点击（谭）",
-      "commit": "40d27f1dfe6f18707812d8ae813b9b3975559275",
+      "commit": "bac3d6e5c6801f31d21cf2c1352edbe620422925",
       "dirty": false,
       "files": {
         "upload_rules.py": {
           "target": "business/erp-stock-rules-python/upload_rules.py",
-          "sha256": "32eb8ae29f5cf2135b172607e138b3b45cf5870bb04980dd8ef6461b0a26faa0"
+          "sha256": "7f05733f270b06fcdf3bc4252bd85be27ed9e667e545b0c1cdfe58a86002c30e"
         },
         "toolbox_bridge.py": {
           "target": "business/erp-stock-rules-python/bridge.py",
-          "sha256": "dfa434c951411c9298c8d7e4eeaaac08b9ff2fdd2df5114f19c333401079ef08"
+          "sha256": "7635395d1c3f2e17afa61a00d64c7201a05a00f6a0be3af183608786e787bc4d"
         }
       }
     }

@@ -472,6 +472,131 @@ def select_rules(rules, numbers):
     return selected
 
 
+def task_snapshot(page):
+    """Only query the current ERP shard. Use server time so local clock skew cannot select an older task."""
+    origin = urlsplit(page.url)
+    if not is_erp_location(origin) or origin.path != "/index.html":
+        raise RuntimeError("快麦任务中心登录已失效。")
+    snapshot = page.evaluate("""
+      async origin => {
+        if (location.origin !== origin) return null;
+        const get = async path => {
+          const r = await fetch(path, {credentials:'same-origin', mode:'same-origin', cache:'no-store',
+            redirect:'error', signal:AbortSignal.timeout(8000), headers:{'X-Requested-With':'XMLHttpRequest'}});
+          if (!r.ok) throw Error('任务中心 HTTP '+r.status);
+          const j = await r.json();
+          if (j.result !== 1) throw Error('无法查看库存任务');
+          return {time:Date.parse(r.headers.get('Date')), data:j.data};
+        };
+        const user = await get('/user/info');
+        const now = user.time;
+        if (!Number.isFinite(now)) return null;
+        const params = new URLSearchParams({startTime:now-7*86400000, endTime:now+60000, module:0,
+          status:'', pageNo:1, pageSize:50, api_name:'item_task_pages'});
+        const tasks = await get('/item/task/pages?'+params);
+        if (!Array.isArray(tasks.data?.list)) return null;
+        const {name,nick,companyId,id} = user.data;
+        return {time:tasks.time, account:[String(companyId),String(id)], staff:[name,nick].filter(Boolean),
+          rows:tasks.data.list.map(({id,content,opTime,module,progress,status,staffName})=>
+            ({id,content,opTime,module,progress,status,staffName}))};
+      }
+    """, f"https://{origin.hostname}")
+    if not snapshot or not snapshot['time'] or not snapshot['staff']:
+        raise RuntimeError("无法核对快麦任务中心的时间或操作人。")
+    return snapshot
+
+
+def matches_task(row, name, snapshot):
+    return (row.get("module") == 0 and row.get("staffName") in snapshot["staff"]
+            and re.fullmatch(r"根据规则\s+" + re.escape(name) + r"\s+(?:条件|勾选)上传库存",
+                             (row.get("content") or "").strip()) is not None)
+
+
+def task_percent(row):
+    if row.get("status") not in (1, 2):
+        raise RuntimeError("库存任务已终止、失败或状态异常，请到快麦任务中心核对。")
+    value = row.get("progress")
+    if type(value) not in (int, float) or not 0 <= value <= 100:
+        raise RuntimeError("快麦未返回有效的任务进度。")
+    return value
+
+
+def new_task(before, current, name):
+    old_ids = {row["id"] for row in before["rows"]}
+    candidates = [row for row in current["rows"] if row["id"] not in old_ids
+                  and before["time"] <= row["opTime"] <= before["time"] + 60000
+                  and matches_task(row, name, current)]
+    if len(candidates) > 1:
+        raise RuntimeError("发现多个同名新任务，无法确定本次进度，请到快麦核对。")
+    if not candidates:
+        return None
+    row = candidates[0]
+    return {"id": row["id"], "opTime": row["opTime"], "percent": task_percent(row)}
+
+
+def bind_task(page, before, name, session):
+    for attempt in range(12):
+        if attempt:
+            page.wait_for_timeout(2000)
+        current = task_snapshot(page)
+        if account_fingerprint(current["account"]) != session:
+            raise RuntimeError("读取任务时快麦账号已变化。")
+        task = new_task(before, current, name)
+        if task:
+            return dict(task, host=urlsplit(page.url).hostname)
+    raise RuntimeError("未找到本次新建的库存任务，请核对操作人和任务中心记录。")
+
+
+def watch_task(job, report):
+    task = job["task"]
+    host = task["host"]
+    if not ERP_AUTHORITY.fullmatch(host):
+        raise RuntimeError("库存任务站点无效。")
+    cancel = Path(job["cancelFile"])
+    url = f"https://{host}/index.html#/index/task_center/"
+    with sync_playwright() as playwright:
+        browser = toolkit_debug_browser(playwright, Path(job["profile"]))
+        context = browser.contexts[0] if browser else playwright.chromium.launch_persistent_context(
+            job["profile"], channel="chrome", headless=True,
+            ignore_default_args=["--use-mock-keychain", "--password-store=basic"])
+        page = context.new_page() if browser else context.pages[0]
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            deadline = time.monotonic() + 480
+            failures = 0
+            percent = task["percent"]
+            while not cancel.exists():
+                try:
+                    snapshot = task_snapshot(page)
+                except Error:
+                    failures += 1
+                    if failures >= 3:
+                        raise RuntimeError("快麦任务中心连续查询失败，请核对任务。") from None
+                else:
+                    if account_fingerprint(snapshot["account"]) != job["session"]:
+                        raise RuntimeError("查询任务进度时快麦账号已变化。")
+                    rows = [row for row in snapshot["rows"]
+                            if row["id"] == task["id"] and row["opTime"] == task["opTime"]
+                            and matches_task(row, job["name"], snapshot)]
+                    if len(rows) != 1:
+                        raise RuntimeError("未能定位原库存任务，请在任务中心核对。")
+                    failures = 0
+                    percent = task_percent(rows[0])
+                    if percent >= 80 or time.monotonic() >= deadline:
+                        return {"percent": percent, "id": task["id"]}
+                    report(percent)
+                for _ in range(10):
+                    if cancel.exists():
+                        break
+                    time.sleep(0.5)
+            return {"cancelled": True}
+        finally:
+            if browser:
+                page.close()
+            else:
+                context.close()
+
+
 def confirm_upload(page, dialog, success, capacity_alert):
     with page.expect_response(lambda response: matches_request(response, UPLOAD_REQUEST), timeout=20_000) as waiting:
         dialog.get_by_role("button", name="确定", exact=True).click(timeout=5000)
@@ -497,7 +622,7 @@ def remaining_rows(selected, start):
     return [{"number": number, "status": "未处理"} for number, _ in selected[start:]]
 
 
-def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, on_row=None):
+def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, on_row=None, track=False):
     page = panel.page
     success = page.locator(".el-message--success:visible").get_by_text("操作成功", exact=True)
     capacity_alert = page.get_by_role("dialog").filter(
@@ -506,6 +631,7 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
         has_text=re.compile(rf"类型码\s*[：:]\s*{UPLOAD_LIMIT_CODE}\b")
     )
     results = []
+    task = None
 
     def record(number, rule, status):
         row = {"number": number, "status": status}
@@ -530,6 +656,10 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
                 expect(dialog).to_be_hidden()
                 status = "已核对并取消"
             else:
+                if track:
+                    before = task_snapshot(page)
+                    if account_fingerprint(before["account"]) != expected_session:
+                        raise RuntimeError("提交前快麦账号已变化。")
                 confirmation_started = True
                 if not confirm_upload(page, dialog, success, capacity_alert):
                     return {
@@ -539,13 +669,19 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
                     }
                 status = "快麦已受理"
             record(number, rule, status)
+            if track and not preview:
+                try:
+                    task = bind_task(page, before, rule.name, expected_session)
+                except (Error, RuntimeError) as exc:
+                    return {"complete": False, "rows": results,
+                            "error": "已受理，进度待核实。" + str(exc).splitlines()[0]}
         except (Error, AssertionError, RuntimeError, KeyboardInterrupt) as exc:
             status = "结果待核实" if confirmation_started else "未提交"
             record(number, rule, status)
             results.extend(remaining_rows(selected, index + 1))
             detail = str(exc).splitlines() or ["操作中断"]
             return {"complete": False, "rows": results, "error": detail[0]}
-    return {"complete": True, "rows": results}
+    return {"complete": True, "rows": results, **({"task": task} if task else {})}
 
 
 def main():

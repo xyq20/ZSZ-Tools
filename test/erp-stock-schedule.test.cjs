@@ -256,3 +256,62 @@ test('stop during an upload preserves the current result and prevents the next r
   clock += 1000;
   assert.equal(schedule.isDue(), false);
 });
+
+test('progress queue keeps its chosen order across restarts, waits at 79 and wraps at 80',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-progress-'));
+  t.after(()=>rm(root,{force:true,recursive:true}));
+  const selected=[7,2].map(number=>({...rules[0],number}));
+  const jobs=[];
+  let percent=79;
+  const options={file:path.join(root,'schedule.json'),now:()=>start,notify:()=>{},
+    execute:async job=>{
+      assert.equal(job.track,true);
+      const [number]=job.numbers;
+      jobs.push(number);
+      return {complete:true,rows:[{number,status:'快麦已受理'}],
+        task:{id:number,opTime:start,host:'erp4.superboss.cc',percent:10}};
+    },
+    watch:async ({task},update)=>{update(79);return {id:task.id,percent};}};
+  let scheduler=createErpStockSchedule(options);
+  scheduler.schedule('progress',selected,'catalog','session');
+  assert.equal((await scheduler.runDue()).percent,10);
+  assert.equal((await scheduler.runDue()).percent,79);
+  assert.deepEqual(jobs,[7]);
+  scheduler=createErpStockSchedule(options);
+  assert.equal(scheduler.status().percent,79);
+  percent=80;
+  assert.equal((await scheduler.runDue()).index,1);
+  assert(scheduler.isDue());
+  await scheduler.runDue();
+  assert.deepEqual(jobs,[7,2]);
+  await scheduler.runDue();
+  await scheduler.runDue();
+  assert.equal(scheduler.status().round.number,2);
+  assert.deepEqual(jobs,[7,2,7]);
+  scheduler.cancel();
+  scheduler.schedule('progress',selected,'catalog','session','once');
+  for(let i=0;i<5;i++)await scheduler.runDue();
+  assert.equal(scheduler.status().state,'completed');
+  assert.deepEqual(jobs,[7,2,7,7,2]);
+});
+
+test('wrong task or cancellation during a poll never allows the next upload',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-stop-'));
+  t.after(()=>rm(root,{force:true,recursive:true}));
+  let release;
+  const scheduler=createErpStockSchedule({file:path.join(root,'schedule.json'),notify:()=>{},
+    execute:async()=>({complete:true,rows:[{number:2,status:'快麦已受理'}],
+      task:{id:10,opTime:start,host:'erp4.superboss.cc',percent:0}}),
+    watch:()=>new Promise(resolve=>{release=resolve;})});
+  for(const stop of [false,true]){
+    scheduler.schedule('progress',rules,'catalog','session');
+    await scheduler.runDue();
+    const poll=scheduler.runDue();
+    assert(!scheduler.isDue());
+    if(stop)scheduler.cancel();
+    release({id:stop?10:12,percent:100});
+    await poll;
+    assert.equal(scheduler.status().state,stop?'cancelled':'review');
+    assert(!scheduler.isDue());
+  }
+});

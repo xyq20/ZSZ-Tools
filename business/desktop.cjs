@@ -133,7 +133,9 @@ function setupBusiness(win,app){
   if(busy||updateLocked||!erpStockRules.scheduleDue())return;
   const task={...stockScheduleContext};
   const started=Date.now();
-  void requestContext.run(task,()=>exclusive(erpStockRules.runScheduled)).then(status=>{
+  // Reading task progress does not reserve the desktop's global business lock.
+  const tracking = erpStockRules.scheduleStatus()?.percent != null;
+  void requestContext.run(task,()=>tracking ? erpStockRules.runScheduled() : exclusive(erpStockRules.runScheduled)).then(status=>{
    if(!status)return;
    const ok=status.state!=='review';
    activity.record({...task,ok,ms:Date.now()-started,error:ok?undefined:status.message});

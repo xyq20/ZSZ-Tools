@@ -36,7 +36,7 @@ async function check() {
             erpPage:{host:'erpb.superboss.cc',stage:'rules_page',listStatus:503,loginReuse:'restored'}},
           {at:'2026-11-23T06:00:00Z',action:'price-save',message:'旧版错误'}],
         logs:{events:'2026-11-24T06:03:00.000Z · 自动 · 0.4.63 · checking → current · 处理耗时 737 ms',installTarget:'0.4.63',install:'已确认主窗口'},tools:{taobao:{records:{unknown:1}}},runtime:{}};
-      if(id==='erp-stock-rules-list')data=rules.map(rule=>({...rule,selected:remembered.includes(rule.number)}));
+      if(id==='erp-stock-rules-list')data=rules.map(rule=>({...rule,selected:remembered.includes(rule.number),order:remembered.indexOf(rule.number)}));
       if(id==='erp-stock-rules-selection-save')remembered=numbers;
       if(id==='erp-stock-rules-preview'){
         global.selections.push(numbers);
@@ -152,6 +152,9 @@ async function check() {
     assert.equal(await first.count(),1);
     await first.nth(0).check();
     await page.getByText(/其中 1 条在筛选外/).first().waitFor();
+    await page.getByRole('button',{name:'调整顺序'}).click();
+    await page.getByRole('button',{name:'上移规则 4'}).click();
+    await page.getByRole('button',{name:'保存顺序'}).click();
     await search.fill('2');
     assert(await first.first().isChecked());
     await page.getByRole('button',{name:'预检所选规则（不上传）'}).click();
@@ -159,7 +162,7 @@ async function check() {
     const bar=page.getByRole('progressbar',{name:'预检进度'});
     await bar.waitFor();
     assert.deepEqual(await bar.evaluate(el=>[el.value,el.max]),[2,2]);
-    assert.deepEqual(await desktop.evaluate(()=>global.selections.at(-1)),[2,4]);
+    assert.deepEqual(await desktop.evaluate(()=>global.selections.at(-1)),[4,2]);
     await search.fill('无此规则');
     await page.getByText('没有匹配的规则',{exact:false}).first().waitFor();
     assert.equal(await first.count(),0);
@@ -191,14 +194,17 @@ async function check() {
     const cancel=page.getByRole('button',{name:'停止循环',exact:true});
     const gap=page.getByLabel('上传间隔（分钟）',{exact:true});
     assert.equal(await gap.inputValue(),'10');
-    assert.equal(await page.locator('#erp-stock-rules-timing select').count(),0);
+    const strategy=page.locator('#erp-stock-rules-strategy');
+    assert.equal(await strategy.inputValue(),'progress');
+    assert(await gap.isHidden());
+    await strategy.selectOption('interval');
     await gap.fill('0');
     assert(await schedule.isDisabled());
     await gap.fill('10');
     await schedule.click();
     await cancel.waitFor();
     assert.equal(await desktop.evaluate(()=>global.scheduled.minutes),10);
-    assert.deepEqual(await desktop.evaluate(()=>global.scheduled.rules.map(rule=>rule.number)),[2,4]);
+    assert.deepEqual(await desktop.evaluate(()=>global.scheduled.rules.map(rule=>rule.number)),[4,2]);
     assert(await updateInterval.isDisabled());
     await gap.fill('20');
     await updateInterval.click();

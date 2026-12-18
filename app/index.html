@@ -217,7 +217,11 @@
     <button id="erp-stock-rules-reveal" data-job disabled>显示清单文件</button>
   </div>
   <div class="rule-filter" id="erp-stock-rules-timing">
-    <label>每隔 <input id="erp-stock-rules-gap-count" aria-label="上传间隔（分钟）" type="number" min="1" step="1" value="10" data-job> 分钟上传一条</label>
+    <label>执行方式 <select id="erp-stock-rules-strategy" data-job>
+      <option value="progress">进度达 80% 继续</option>
+      <option value="interval">固定间隔</option>
+    </select></label>
+    <label id="erp-stock-rules-gap" hidden>每隔 <input id="erp-stock-rules-gap-count" aria-label="上传间隔（分钟）" type="number" min="1" step="1" value="10" data-job> 分钟上传一条</label>
     <button id="erp-stock-rules-schedule-save" type="button" data-job disabled>启用循环上传</button>
     <button id="erp-stock-rules-schedule-interval" type="button" data-job hidden disabled>更新间隔</button>
     <button id="erp-stock-rules-schedule-cancel" type="button" hidden disabled>停止循环</button>
@@ -237,7 +241,14 @@
         <div id="erp-stock-rules-filter" class="rule-filter" hidden>
           <label>搜索规则<input id="erp-stock-rules-search" type="search" placeholder="规则名称或编号" autocomplete="off"></label>
           <span id="erp-stock-rules-count" role="status"></span>
+          <button id="erp-stock-rules-sort" type="button" disabled>调整顺序</button>
         </div>
+        <dialog id="erp-stock-rules-order" aria-labelledby="erp-order-title">
+          <h2 id="erp-order-title">调整执行顺序</h2>
+          <p>拖动规则或点击箭头调整顺序。保存后，预检和上传都按此顺序执行。</p>
+          <ol id="erp-stock-rules-queue"></ol>
+          <div class="dialog-actions"><button id="erp-stock-rules-discard">取消</button><button id="erp-stock-rules-apply">保存顺序</button></div>
+        </dialog>
         <div id="erp-stock-rules-table" class="result-table"></div>
 </section>
       <section id="ops" class="page" hidden aria-labelledby="ops-title">

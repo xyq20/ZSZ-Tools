@@ -19,7 +19,14 @@ function parseInterval(value=10) {
   return minutes;
 }
 
-function createErpStockSchedule({file, execute, notify, now = Date.now}) {
+function validTask(task) {
+  return Number.isSafeInteger(task?.id) && task.id > 0 && validTime(task.opTime) &&
+    typeof task.host === 'string' && /^(?:vip)?erp[a-z]?[0-9]*\.superboss\.cc$/.test(task.host) &&
+    Number.isFinite(task.percent) && task.percent >= 0 && task.percent <= 100;
+}
+
+function createErpStockSchedule({file, execute, notify, now = Date.now, watch, stopWatch}) {
+  let checking = false;
   let plan = null;
   try {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -44,7 +51,10 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
       throw Error('Invalid schedule');
     }
     parseInterval(saved.minutes);
-    if (saved.state === 'pending' && (saved.index || saved.retry)) {
+    if (saved.task && (!saved.byProgress || saved.retry || !validTask(saved.task) ||
+        saved.results?.[saved.index]?.number !== saved.rules[saved.index].number ||
+        saved.results[saved.index].status !== '快麦已受理')) throw Error('Invalid task');
+    if (saved.state === 'pending' && (saved.index || saved.retry || saved.task)) {
       if (!validRound(saved.round) ||
           !validTime(saved.ruleStartedAt) || saved.resultRound?.number !== saved.round.number ||
           !saved.rules.slice(0,saved.index).every((rule,i) =>
@@ -65,7 +75,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
     if (!plan) return null;
     const {state, nextAt, minutes, rules, message, results, round, resultRound} = plan;
     const {mode, index, retry} = plan;
-    return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry};
+    return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry, byProgress:plan.byProgress, percent:plan.task?.percent};
   }
 
   function save(next) {
@@ -88,7 +98,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
   }
 
   function afterRule(active, result) {
-    const {rules, index, round, mode} = active;
+    const {rules, index, round} = active;
     const number = rules[index].number;
     const row = result.rows?.[0];
     if (result.rows?.length !== 1 || row?.number !== number) {
@@ -121,6 +131,18 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
       return {...next, state:'review', message:result.error || '上传结果待核实，请到快麦核对。'};
     }
     if (stopping) return {...next, state:'cancelled', message:'本条已受理，已停止上传。'};
+    if (active.byProgress && !result.retry) {
+      if (!validTask(result.task)) return {...next,state:'review',message:'已受理，未能定位快麦任务，请核对。'};
+      results[index] = {...row,percent:result.task.percent};
+      if (result.task.percent < 80) {
+        return {...next,task:result.task,state:'pending',nextAt:finishedAt,message:''};
+      }
+    }
+    return advance(next, finishedAt);
+  }
+
+  function advance(next, finishedAt) {
+    const {rules,index,mode,results} = next;
     const last = index + 1 === rules.length;
     const skipped = results.filter(item=>item.status===SKIPPED).length;
     const summary = skipped ? `本轮已跳过 ${skipped} 条，详见受理记录。` : '';
@@ -128,14 +150,47 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
       return {...next, state:'completed', message:summary || '本批规则均已受理。'};
     }
     // Anchor to the actual start of each rule. Skip missed slots instead of catching up in a burst.
-    const nextAt = nextRun(active.minutes,active.ruleStartedAt,finishedAt);
+    const nextAt = next.byProgress ? finishedAt : nextRun(next.minutes,next.ruleStartedAt,finishedAt);
     return {...next, state:'pending', index:last ? 0 : index + 1, nextAt,
       message:summary || (last ? '本轮规则均已受理。' : '')};
   }
 
+  // While waiting, only query the bound task. A restart can safely resume this read.
+  async function checkTask() {
+    const {task, index, rules, session} = plan;
+    const current = () => plan.state === 'pending' && plan.task?.id === task.id;
+    const update = percent => {
+      if (!current()) return;
+      const updated = {...task, percent};
+      if (!validTask(updated)) throw Error('快麦任务进度无效。');
+      const results = plan.results.map((row,i)=>i === index ? {...row,percent} : row);
+      const next = {...plan, results, task:updated};
+      if (percent >= 80) {
+        delete next.task;
+        save(advance(next, now()));
+      } else if (percent !== plan.task.percent) save(next);
+    };
+    checking = true;
+    try {
+      const result = await watch({action:'watch',task,session,name:rules[index].name}, percent=>{
+        if (percent < 80) update(percent);
+      });
+      if (current() && !result?.cancelled) {
+        if (result?.id !== task.id) throw Error('快麦任务编号变化。');
+        update(result.percent);
+      }
+    } catch (error) {
+      if (current()) save({...plan,state:'review',message:'已受理，进度待核实。'+error.message});
+    } finally {
+      checking = false;
+    }
+    return status();
+  }
+
   async function runDue() {
     const instant = now();
-    if (plan?.state !== 'pending' || instant < plan.nextAt) return;
+    if (checking || plan?.state !== 'pending' || instant < plan.nextAt) return;
+    if (plan.task) return checkTask();
     const startRound = plan.index === 0 && !plan.retry;
     const round = startRound ? {number:(plan.round?.number ?? 0) + 1, startedAt:instant} : plan.round;
     const active = {...plan, round, ruleStartedAt:instant,
@@ -151,7 +206,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
     try {
       const result = await execute({
         action:'upload', numbers:[active.rules[active.index].number],
-        fingerprint:active.fingerprint, session:active.session,
+        fingerprint:active.fingerprint, session:active.session, ...(active.byProgress ? {track:true} : {}),
       }, {done:active.index,total:active.rules.length});
       final = afterRule(active, result);
     } catch (error) {
@@ -168,16 +223,19 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
 
   return {
     status,
-    isDue: () => plan?.state === 'pending' && now() >= plan.nextAt,
+    isChecking: () => checking,
+    isDue: () => !checking && plan?.state === 'pending' && now() >= plan.nextAt,
     schedule(value, rules, fingerprint, session, mode='continuous') {
       if (!['once','continuous'].includes(mode)) throw Error('无效的上传任务。');
       if (['running','stopping'].includes(plan?.state)) throw Error('当前规则正在执行。');
-      const minutes = parseInterval(value);
-      return save({version:2, mode, minutes, index:0, retry:0, state:'pending',
+      if (checking || (plan?.state === 'pending' && plan.task)) throw Error('请先停止当前任务监控。');
+      const byProgress = value === 'progress';
+      const minutes = byProgress ? 10 : parseInterval(value);
+      return save({version:2, mode, minutes, byProgress, index:0, retry:0, state:'pending',
         nextAt:now(), rules, fingerprint, session});
     },
     updateInterval(value) {
-      if (plan?.state !== 'pending') throw Error('当前没有可调整的上传任务。');
+      if (plan?.state !== 'pending' || plan.byProgress) throw Error('当前没有可调整的上传任务。');
       const minutes = parseInterval(value);
       if (minutes === plan.minutes) return status();
       const nextAt = !plan.retry && validTime(plan.ruleStartedAt) ? Math.max(now(),plan.ruleStartedAt + minutes * 60_000) : plan.nextAt;
@@ -188,8 +246,9 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
         return save({...plan, state:'stopping', message:'当前规则结束后停止。'});
       }
       if (plan?.state !== 'pending') throw Error('当前没有等待执行的上传任务。');
+      if (checking) stopWatch?.();
       const results = plan.results?.map(row=>row.status==='等待重试' ? {...row,status:'未提交'} : row);
-      return save({...plan, results, state:'cancelled', retry:0, message:undefined});
+      return save({...plan, results, state:'cancelled', task:undefined, retry:0, message:plan.task?'已停止跟进，快麦已受理的任务仍会继续。':undefined});
     },
     runDue,
   };

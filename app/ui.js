@@ -167,6 +167,7 @@ let soutuReview;
 let soutuStyles=[];
 let soutuPublishBlock='';
 let hasReturnRateResult=false;
+let erpOrder=[],erpDraft=[],erpDrag=null;
 let erpRules=null,erpRulesReady=false,erpSchedule=null,erpStopping=false;
 let busy=false,currentTask=null,localTool=null,hasBook=false,hasPrices=false,hasFillablePrices=false,hasReport=false,hasMonthlyBook=false,hasMonthlyPreview=false,hasMonthlyReport=false,canSaveMonthly=false,hasStockBook=false;
 const statusFor=tool=>document.getElementById(tool+'-progress');
@@ -260,9 +261,68 @@ function renderErpRuleProgress({action,total,done,phase}){
  erpRuleField('batch').hidden=false;
  erpRuleField('retry-cancel').hidden=phase!=='waiting';
 }
-function checkedErpRules(){
- return [...erpRuleField('table').querySelectorAll('input:checked')].map(input=>Number(input.value));
+function checkedErpRules(){return [...erpOrder];}
+function erpTiming(){
+ return erpRuleField('strategy').value==='progress'?'progress':erpRuleField('gap-count').value;
 }
+function saveErpOrder(){
+ const ranks=new Map(erpOrder.map((number,index)=>[number,index+1]));
+ for(const input of erpRuleField('table').querySelectorAll('input')){
+  input.nextElementSibling.textContent=ranks.get(Number(input.value))||'';
+ }
+ if(erpRulesReady)call('erp-stock-rules-selection-save',checkedErpRules()).catch(error=>{
+  erpRuleField('progress').textContent='本次勾选或排序未能保存。'+error.message;
+ });
+}
+function moveErpRule(from,to){
+ if(from===null||to<0||to>=erpDraft.length||from===to)return;
+ erpDraft.splice(to,0,...erpDraft.splice(from,1));
+ showErpQueue();
+ erpRuleField('queue').children[to].scrollIntoView({block:'nearest'});
+}
+function showErpQueue(){
+ const queue=erpRuleField('queue');
+ queue.replaceChildren();
+ for(const [index,number] of erpDraft.entries()){
+  const rule=erpRules[number-1];
+  const row=document.createElement('li');
+  row.draggable=true;
+  const rank=document.createElement('strong');
+  rank.textContent=index+1;
+  const name=document.createElement('span');
+  name.textContent=rule.name;
+  const detail=document.createElement('small');
+  detail.textContent='编号 '+number+' · 优先级 '+rule.priority;
+  name.append(detail);
+  row.append(rank,name);
+  for(const delta of [-1,1]){
+   const button=document.createElement('button');
+   button.textContent=delta<0?'↑':'↓';
+   button.setAttribute('aria-label',(delta<0?'上移':'下移')+'规则 '+number);
+   button.disabled=index+delta<0||index+delta>=erpDraft.length;
+   button.onclick=()=>moveErpRule(index,index+delta);
+   row.append(button);
+  }
+  row.ondragstart=e=>{erpDrag=index;e.dataTransfer.setData('text/plain',String(number));};
+  row.ondragover=e=>{if(erpDrag!==null){e.preventDefault();row.classList.add('drag-over');}};
+  row.ondragleave=()=>row.classList.remove('drag-over');
+  row.ondragend=()=>{erpDrag=null;row.classList.remove('drag-over');};
+  row.ondrop=e=>{e.preventDefault();row.classList.remove('drag-over');moveErpRule(erpDrag,index);erpDrag=null;};
+  queue.append(row);
+ }
+}
+erpRuleField('sort').onclick=()=>{
+ erpDraft=checkedErpRules();
+ showErpQueue();
+ erpRuleField('order').showModal();
+};
+erpRuleField('discard').onclick=()=>erpRuleField('order').close();
+erpRuleField('apply').onclick=()=>{
+ erpOrder=erpDraft;
+ saveErpOrder();
+ erpRuleField('order').close();
+};
+erpRuleField('strategy').onchange=refreshActions;
 function filterErpRules(){
  const filter=erpRuleField('filter');
  filter.hidden=!erpRules?.length;
@@ -288,12 +348,20 @@ function refreshErpRulesActions(locked){
  const gap=erpRuleField('gap-count');
  const waiting=erpSchedule?.state==='pending';
  const once=erpSchedule?.mode==='once'&&['pending','running','stopping'].includes(erpSchedule.state);
- const validGap=/^\d+$/.test(gap.value)&&gap.validity.valid;
- erpRuleField('schedule-save').hidden=once;
- erpRuleField('timing-hint').textContent=(once?'本次只执行一轮。':
+ const active=['pending','running','stopping'].includes(erpSchedule?.state);
+ const tracking=active&&erpSchedule.byProgress;
+ erpRuleField('strategy').disabled=locked||active;
+ erpRuleField('sort').disabled=locked||!erpRulesReady||count<2||active;
+ erpRuleField('list').disabled=locked||tracking;
+ const byProgress=erpTiming()==='progress';
+ erpRuleField('gap').hidden=byProgress;
+ const validGap=byProgress||/^\d+$/.test(gap.value)&&gap.validity.valid;
+ erpRuleField('schedule-save').hidden=once||tracking;
+ erpRuleField('timing-hint').textContent=byProgress?
+   '首条立即上传，每 5 秒查询快麦任务进度，达到 80% 后继续下一条。循环时按相同顺序从头开始。':(once?'本次只执行一轮。':
    '启用循环后立即上传第一条，最后一条之后按相同间隔回到第一条。')+
    '请保持电脑唤醒、工具箱运行及快麦登录。';
- erpRuleField('preview').disabled=locked||!erpRulesReady||!count;
+ erpRuleField('preview').disabled=locked||tracking||!erpRulesReady||!count;
  erpRuleField('upload').disabled=locked||waiting||!erpRulesReady||!count||!validGap;
  erpRuleField('upload').textContent=count?`上传所选库存（${count} 条）`:'上传所选库存';
  erpRuleField('reveal').disabled=locked||!erpRules;
@@ -301,7 +369,7 @@ function refreshErpRulesActions(locked){
  erpRuleField('schedule-interval').disabled=locked||!waiting||!validGap||Number(gap.value)===erpSchedule.minutes;
  erpRuleField('schedule-cancel').disabled=erpStopping||!['pending','running'].includes(erpSchedule?.state);
  for(const input of erpRuleField('table').querySelectorAll('input')){
-  input.disabled=locked||!erpRulesReady||input.dataset.manual!=='启用';
+  input.disabled=locked||tracking||!erpRulesReady||input.dataset.manual!=='启用';
  }
 }
 function renderErpSchedule(schedule){
@@ -314,25 +382,29 @@ function renderErpSchedule(schedule){
  erpRuleField('details').hidden=!schedule?.rules?.length;
  const waiting=schedule?.state==='pending';
  erpRuleField('schedule-cancel').hidden=!['pending','running'].includes(schedule?.state);
- erpRuleField('schedule-interval').hidden=!waiting;
+ erpRuleField('schedule-interval').hidden=!waiting||schedule.byProgress;
  erpRuleField('schedule-save').textContent=waiting?'替换循环规则':'启用循环上传';
  erpRuleField('schedule-cancel').textContent=schedule?.mode==='once'?'停止上传':'停止循环';
  if(schedule){
+  if(['pending','running','stopping'].includes(schedule.state)){
+   erpRuleField('strategy').value=schedule.byProgress?'progress':'interval';
+  }
   if(schedule.minutes&&schedule.minutes!==previous?.minutes){
    erpRuleField('gap-count').value=String(schedule.minutes);
   }
   const index=schedule.index??0;
   const target=schedule.rules?.[index];
-  const starting=waiting&&!index&&!schedule.retry;
+  const tracking=waiting&&schedule.percent!=null;
+  const starting=waiting&&!index&&!schedule.retry&&!tracking;
   const label={pending:schedule.retry?'等待重试':starting?(schedule.round?'等待下一轮':'等待开始'):'等待下一条',running:'执行中',
    stopping:'即将停止',review:'请核对结果',completed:'已完成',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
   const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
    day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
-  const next=waiting?'下次北京时间 '+clock.format(schedule.nextAt):'';
+  const next=waiting&&!tracking?'下次北京时间 '+clock.format(schedule.nextAt):'';
   const round=schedule.round&&schedule.mode!=='once'?'第 '+(schedule.round.number+(starting?1:0))+' 轮':'';
-  const current=target&&(waiting||schedule.state==='running')?(waiting&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
-  const gap=schedule.minutes?'每 '+schedule.minutes+' 分钟一条':'';
-  status.textContent=[gap,label,round,current,next,schedule.message].filter(Boolean).join(' · ');
+  const current=target&&(waiting||schedule.state==='running')?(waiting&&!tracking&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
+  const gap=schedule.byProgress?'进度达 80% 继续':schedule.minutes?'每 '+schedule.minutes+' 分钟一条':'';
+  status.textContent=[gap,tracking?'任务中心 '+schedule.percent+'%':label,round,current,next,schedule.message].filter(Boolean).join(' · ');
   const results=new Map((schedule.results||[]).map(row=>[row.number,row.status]));
   const summary=erpRuleField('details').querySelector('summary');
   summary.textContent=schedule.resultRound?'第 '+schedule.resultRound.number+' 轮受理记录（北京时间 '+clock.format(schedule.resultRound.finishedAt)+'）':
@@ -343,6 +415,15 @@ function renderErpSchedule(schedule){
    const phase=schedule.retry&&waiting?'waiting':schedule.state==='review'?'stopped':schedule.state;
    renderErpRuleProgress({action:'upload',total:schedule.rules.length,done,phase});
    erpRuleField('batch-label').textContent=starting&&results.size?'上一轮上传进度':'上传进度';
+   if(tracking){
+    erpRuleField('batch-label').textContent='快麦任务进度 · '+(index+1)+' / '+schedule.rules.length+' 条';
+    erpRuleField('batch-count').textContent=schedule.percent+'%';
+    erpRuleField('batch-bar').max=100;
+    erpRuleField('batch-bar').value=schedule.percent;
+   }
+   for(const row of schedule.results||[]){
+    if(row.percent!=null)results.set(row.number,row.status+' · '+row.percent+'%');
+   }
    if(!active)erpRuleField('progress').textContent='';
    if(erpRules){
     const matches=schedule.rules.every(rule=>{
@@ -370,9 +451,10 @@ async function loadErpSchedule(){
  try{renderErpSchedule(await call('erp-stock-rules-schedule-status'));}
  catch(error){erpRuleField('schedule-status').hidden=false;erpRuleField('schedule-status').textContent=error.message;}
 }
-function renderErpRules(numbers=erpRules.filter(rule=>rule.selected).map(rule=>rule.number)){
+function renderErpRules(numbers=erpRules.filter(rule=>rule.selected).sort((a,b)=>a.order-b.order).map(rule=>rule.number)){
+ erpOrder=[...numbers];
  const selected=new Set(numbers);
- table('erp-stock-rules-table',['选择','编号','规则名称','优先级','手动上传','生效','创建时间','本批结果'],
+ table('erp-stock-rules-table',['顺序','编号','规则名称','优先级','手动上传','生效','创建时间','本批结果'],
   erpRules.map(rule=>['',rule.number,rule.name,rule.priority,rule.manual_status,rule.effective_status,rule.created_at,rule.result]));
  const rows=erpRuleField('table').querySelectorAll('tbody tr');
  for(const [index,rule] of erpRules.entries()){
@@ -382,19 +464,22 @@ function renderErpRules(numbers=erpRules.filter(rule=>rule.selected).map(rule=>r
   input.checked=selected.has(rule.number);
   input.dataset.manual=rule.manual_status;
   input.setAttribute('aria-label',`选择 ${rule.name}，优先级 ${rule.priority}`);
-  rows[index].firstElementChild.append(input);
+  const rank=document.createElement('strong');
+  rank.textContent=input.checked?numbers.indexOf(rule.number)+1:'';
+  rows[index].firstElementChild.append(input,rank);
  }
 }
 erpRuleField('search').addEventListener('input',filterErpRules);
-erpRuleField('table').addEventListener('change',()=>{
+erpRuleField('table').addEventListener('change',({target})=>{
+ const number=Number(target.value);
+ erpOrder=erpOrder.filter(n=>n!==number);
+ if(target.checked)erpOrder.push(number);
  filterErpRules();
  refreshActions();
- if(erpRulesReady)call('erp-stock-rules-selection-save',checkedErpRules()).catch(error=>{
-  erpRuleField('progress').textContent='本次勾选未能保存。'+error.message;
- });
+ saveErpOrder();
 });
 erpRuleField('list').addEventListener('click',()=>run('erp-stock-rules',async()=>{
- erpRules=null;erpRulesReady=false;
+ erpOrder=[];erpRules=null;erpRulesReady=false;
  erpRuleField('batch').hidden=true;
  erpRuleField('table').replaceChildren();
  erpRuleField('search').value='';
@@ -412,7 +497,7 @@ for(const action of ['preview','upload']){
   if(!erpRulesReady||!numbers.length)return;
   run('erp-stock-rules',async()=>{
    let result;
-   try{result=await call('erp-stock-rules-'+action,numbers,erpRuleField('gap-count').value);}
+   try{result=await call('erp-stock-rules-'+action,numbers,erpTiming());}
    catch(error){if(action==='upload')erpRulesReady=false;throw error;}
    if(!result){erpRuleField('progress').textContent='已取消提交。';return;}
    const erpRulesSubmitted=action==='upload';
@@ -438,7 +523,7 @@ erpRuleField('retry-cancel').addEventListener('click',async event=>{
 });
 erpRuleField('gap-count').addEventListener('input',refreshActions);
 erpRuleField('schedule-save').addEventListener('click',()=>run('erp-stock-rules',async()=>{
- const schedule=await call('erp-stock-rules-schedule-save',checkedErpRules(),erpRuleField('gap-count').value);
+ const schedule=await call('erp-stock-rules-schedule-save',checkedErpRules(),erpTiming());
  if(schedule)renderErpSchedule(schedule);
 }));
 erpRuleField('schedule-interval').addEventListener('click',()=>run('erp-stock-rules',async()=>{
