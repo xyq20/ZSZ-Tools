@@ -153,7 +153,13 @@ async function check() {
     await first.nth(0).check();
     await page.getByText(/其中 1 条在筛选外/).first().waitFor();
     await page.getByRole('button',{name:'调整顺序'}).click();
-    await page.getByRole('button',{name:'上移规则 4'}).click();
+    const queue=page.locator('#erp-stock-rules-queue li');
+    const grip=page.getByRole('button',{name:/拖动排序规则 4/});
+    await grip.dragTo(queue.first());
+    assert.match(await queue.first().innerText(),/NRL089/);
+    await grip.press('ArrowDown');
+    assert.match(await queue.last().innerText(),/NRL089/);
+    await grip.press('ArrowUp');
     await page.getByRole('button',{name:'保存顺序'}).click();
     await search.fill('2');
     assert(await first.first().isChecked());

@@ -274,19 +274,99 @@ function saveErpOrder(){
   erpRuleField('progress').textContent='本次勾选或排序未能保存。'+error.message;
  });
 }
+const erpQueue=erpRuleField('queue');
+const erpOrderDialog=erpRuleField('order');
+
 function moveErpRule(from,to){
- if(from===null||to<0||to>=erpDraft.length||from===to)return;
+ if(to<0||to>=erpDraft.length||from===to)return;
  erpDraft.splice(to,0,...erpDraft.splice(from,1));
- showErpQueue();
- erpRuleField('queue').children[to].scrollIntoView({block:'nearest'});
+ const row=erpQueue.children[from];
+ erpQueue.insertBefore(row,erpQueue.children[to+(from<to?1:0)]||null);
+ Array.from(erpQueue.children).forEach((item,i)=>item.firstElementChild.textContent=i+1);
 }
+
+function positionErpDrag(){
+ const drag=erpDrag;
+ const bounds=erpQueue.getBoundingClientRect();
+ const y=Math.min(bounds.bottom-1,Math.max(bounds.top+1,drag.y));
+ const target=document.elementFromPoint(bounds.left+bounds.width/2,y)?.closest('li');
+ if(target?.parentElement===erpQueue && target!==drag.row){
+  const from=erpDraft.indexOf(drag.number);
+  const to=Array.prototype.indexOf.call(erpQueue.children,target);
+  const rect=target.getBoundingClientRect();
+  const middle=rect.top+rect.height/2;
+  if(from<to ? y>=middle-1 : y<=middle+1)moveErpRule(from,to);
+ }
+ drag.ghost.style.top=Math.max(bounds.top,Math.min(bounds.bottom-drag.height,y-drag.offset))+'px';
+ drag.ghost.firstElementChild.textContent=drag.row.firstElementChild.textContent;
+ const edge=40;
+ const speed=Math.max(0,y-bounds.bottom+edge)-Math.max(0,bounds.top+edge-y);
+ if(speed && drag.moved && !drag.frame){
+  drag.frame=requestAnimationFrame(()=>{
+   drag.frame=0;
+   const before=erpQueue.scrollTop;
+   erpQueue.scrollTop+=Math.sign(speed)*Math.ceil(Math.abs(speed)/3);
+   if(erpQueue.scrollTop!==before)positionErpDrag();
+  });
+ }
+}
+
+function finishErpDrag(commit){
+ if(!erpDrag)return;
+ const drag=erpDrag;
+ erpDrag=null;
+ cancelAnimationFrame(drag.frame);
+ drag.ghost.remove();
+ drag.row.classList.remove('is-moving');
+ if(!commit)moveErpRule(erpDraft.indexOf(drag.number),drag.start);
+ if(erpQueue.hasPointerCapture(drag.id))erpQueue.releasePointerCapture(drag.id);
+ drag.row.scrollIntoView({block:'nearest'});
+}
+
+erpQueue.onpointerdown=event=>{
+ const grip=event.target.closest('.rule-grip');
+ if(!grip||erpDrag||event.button!==0||!event.isPrimary)return;
+ event.preventDefault();
+ const row=grip.closest('li');
+ const number=Number(grip.value);
+ const rect=row.getBoundingClientRect();
+ const ghost=row.cloneNode(true);
+ ghost.classList.add('rule-ghost');
+ ghost.setAttribute('aria-hidden','true');
+ ghost.inert=true;
+ ghost.style.left=rect.left+'px';
+ ghost.style.width=rect.width+'px';
+ erpOrderDialog.append(ghost);
+ row.classList.add('is-moving');
+ // Capture on the list so moving the row between siblings does not end the gesture.
+ erpQueue.setPointerCapture(event.pointerId);
+ erpDrag={row,ghost,number,start:erpDraft.indexOf(number),id:event.pointerId,
+  y:event.clientY,offset:event.clientY-rect.top,height:rect.height,frame:0};
+ positionErpDrag();
+};
+erpQueue.onpointermove=event=>{
+ if(erpDrag?.id!==event.pointerId)return;
+ erpDrag.moved=true;
+ erpDrag.y=event.clientY;
+ positionErpDrag();
+};
+erpQueue.onpointerup=event=>{
+ if(erpDrag?.id===event.pointerId)finishErpDrag(true);
+};
+erpQueue.onlostpointercapture=erpQueue.onpointercancel=event=>{
+ if(erpDrag?.id===event.pointerId)finishErpDrag(false);
+};
+erpOrderDialog.oncancel=event=>{
+ if(erpDrag){event.preventDefault();finishErpDrag(false);}
+};
+erpOrderDialog.onclose=()=>finishErpDrag(false);
+
 function showErpQueue(){
- const queue=erpRuleField('queue');
- queue.replaceChildren();
+ erpQueue.replaceChildren();
+ erpRuleField('order-count').textContent=erpDraft.length+' 条规则';
  for(const [index,number] of erpDraft.entries()){
   const rule=erpRules[number-1];
   const row=document.createElement('li');
-  row.draggable=true;
   const rank=document.createElement('strong');
   rank.textContent=index+1;
   const name=document.createElement('span');
@@ -294,27 +374,30 @@ function showErpQueue(){
   const detail=document.createElement('small');
   detail.textContent='编号 '+number+' · 优先级 '+rule.priority;
   name.append(detail);
-  row.append(rank,name);
-  for(const delta of [-1,1]){
-   const button=document.createElement('button');
-   button.textContent=delta<0?'↑':'↓';
-   button.setAttribute('aria-label',(delta<0?'上移':'下移')+'规则 '+number);
-   button.disabled=index+delta<0||index+delta>=erpDraft.length;
-   button.onclick=()=>moveErpRule(index,index+delta);
-   row.append(button);
-  }
-  row.ondragstart=e=>{erpDrag=index;e.dataTransfer.setData('text/plain',String(number));};
-  row.ondragover=e=>{if(erpDrag!==null){e.preventDefault();row.classList.add('drag-over');}};
-  row.ondragleave=()=>row.classList.remove('drag-over');
-  row.ondragend=()=>{erpDrag=null;row.classList.remove('drag-over');};
-  row.ondrop=e=>{e.preventDefault();row.classList.remove('drag-over');moveErpRule(erpDrag,index);erpDrag=null;};
-  queue.append(row);
+  const grip=document.createElement('button');
+  grip.type='button';
+  grip.className='rule-grip';
+  grip.value=number;
+  grip.setAttribute('aria-label','拖动排序规则 '+number+'，'+rule.name);
+  grip.setAttribute('aria-keyshortcuts','ArrowUp ArrowDown');
+  grip.title='按住上下拖动，也可使用 ↑ ↓ 键';
+  grip.onkeydown=event=>{
+   if(erpDrag||!['ArrowUp','ArrowDown'].includes(event.key))return;
+   event.preventDefault();
+   const from=erpDraft.indexOf(number);
+   moveErpRule(from,from+(event.key==='ArrowUp'?-1:1));
+   grip.focus({preventScroll:true});
+   row.scrollIntoView({block:'nearest'});
+  };
+  row.append(rank,name,grip);
+  erpQueue.append(row);
  }
 }
 erpRuleField('sort').onclick=()=>{
  erpDraft=checkedErpRules();
  showErpQueue();
- erpRuleField('order').showModal();
+ erpOrderDialog.showModal();
+ erpQueue.scrollTop=0;
 };
 erpRuleField('discard').onclick=()=>erpRuleField('order').close();
 erpRuleField('apply').onclick=()=>{
