@@ -246,6 +246,9 @@
         <dialog id="erp-stock-rules-order" aria-labelledby="erp-order-title">
           <h2 id="erp-order-title">调整执行顺序 <span id="erp-stock-rules-order-count"></span></h2>
           <p>按住右侧手柄上下拖动。保存后，预检和上传将按此顺序执行。</p>
+          <div class="rule-order-columns" aria-hidden="true">
+            <span>顺序</span><span>规则名称</span><span>编号</span><span>优先级</span><span>拖动</span>
+          </div>
           <ol id="erp-stock-rules-queue"></ol>
           <div class="dialog-actions"><button id="erp-stock-rules-discard">取消</button><button id="erp-stock-rules-apply">保存顺序</button></div>
         </dialog>

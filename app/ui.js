@@ -371,9 +371,12 @@ function showErpQueue(){
   rank.textContent=index+1;
   const name=document.createElement('span');
   name.textContent=rule.name;
-  const detail=document.createElement('small');
-  detail.textContent='编号 '+number+' · 优先级 '+rule.priority;
-  name.append(detail);
+  const code=document.createElement('span');
+  code.textContent=number;
+  code.setAttribute('aria-label','编号 '+number);
+  const priority=document.createElement('span');
+  priority.textContent=rule.priority;
+  priority.setAttribute('aria-label','优先级 '+rule.priority);
   const grip=document.createElement('button');
   grip.type='button';
   grip.className='rule-grip';
@@ -389,7 +392,7 @@ function showErpQueue(){
    grip.focus({preventScroll:true});
    row.scrollIntoView({block:'nearest'});
   };
-  row.append(rank,name,grip);
+  row.append(rank,name,code,priority,grip);
   erpQueue.append(row);
  }
 }
