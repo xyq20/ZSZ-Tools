@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const {mkdtemp, readFile, rm} = require('node:fs/promises');
+const {mkdtemp, readFile, writeFile, rm} = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -9,17 +9,15 @@ const start = Date.UTC(2026, 10, 24, 1, 5);
 const minute = 60_000;
 const rules = [{number:2, name:'测试规则二', priority:'49', created_at:'2026-01-02 12:00:00'}];
 
-test('supports positive integer seconds, minutes and hours', () => {
-  assert.equal(parseInterval('30','seconds').intervalMs, 30_000);
-  assert.equal(parseInterval(30,'minutes').intervalMs, 1_800_000);
-  assert.equal(parseInterval(1,'hours').intervalMs, 3_600_000);
-  for (const value of [0, -1, true, '1.5', '1e2', '9999999999999999']) {
-    assert.throws(() => parseInterval(value,'minutes'), /整数/);
+test('one positive integer minute setting defaults to ten minutes', () => {
+  assert.equal(parseInterval(),10);
+  assert.equal(parseInterval('20'),20);
+  for (const value of [0,-1,true,'','1.5','1e2','9999999999999999']) {
+    assert.throws(()=>parseInterval(value),/整数/);
   }
-  assert.throws(() => parseInterval('1','days'), /间隔/);
 });
 
-test('each fixed 30-minute round submits the entire selection and survives an application restart', async t => {
+test('fixed rounds process one rule at a time and resume the next rule after restart', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'erp-stock-scheduled-'));
   t.after(() => rm(root, {force:true, recursive:true}));
   const file = path.join(root, 'schedule.json');
@@ -36,57 +34,134 @@ test('each fixed 30-minute round submits the entire selection and survives an ap
       const saved = JSON.parse(await readFile(file, 'utf8'));
       assert.equal(saved.state, 'running');
       await gate;
-      return {complete:true, rows:results};
+      return {complete:true, rows:results.filter(row => job.numbers.includes(row.number))};
     },
   };
   const configured = createErpStockSchedule(options);
   assert.equal(configured.status(), null);
-  assert.equal(configured.schedule(30, 'minutes', selected, 'catalog', 'session').nextAt, start + 30 * minute);
-  await configured.runDue();
+  assert.equal(configured.schedule(10, selected, 'catalog', 'session').nextAt, start);
+  assert.equal(configured.isDue(),true);
   assert.deepEqual(jobs, []);
 
   const restarted = createErpStockSchedule(options);
-  clock = start + 30 * minute + 1000;
+  clock = start + 1000;
   const running = restarted.runDue();
   await restarted.runDue();
   const interrupted = createErpStockSchedule(options);
   assert.equal(interrupted.status().state, 'review');
   await interrupted.runDue();
-  clock = start + 42 * minute;
+  clock = start + 12 * minute;
   release();
   await running;
-  const job = {action:'upload', numbers:[2,5], fingerprint:'catalog', session:'session'};
+  const job = {action:'upload', numbers:[2], fingerprint:'catalog', session:'session'};
   assert.deepEqual(jobs, [job]);
   assert.equal(restarted.status().state, 'pending');
-  assert.equal(restarted.status().nextAt, start + 60 * minute);
-  assert.deepEqual(restarted.status().results, results);
-  await createErpStockSchedule(options).runDue();
+  assert.equal(restarted.status().nextAt, start + 20 * minute + 1000);
+  const resumed = createErpStockSchedule(options);
+  await resumed.runDue();
   assert.equal(jobs.length, 1);
-  clock = start + 60 * minute;
-  await restarted.runDue();
-  assert.deepEqual(jobs, [job,job]);
-  assert.equal(restarted.status().nextAt, start + 90 * minute);
+  clock = resumed.status().nextAt;
+  await resumed.runDue();
+  assert.deepEqual(jobs,[job,{...job,numbers:[5]}]);
+  assert.deepEqual(resumed.status().results,results);
+  assert.equal(resumed.status().nextAt,start + 30 * minute + 1000);
 });
 
-test('changing an interval restarts timing and a missed round is skipped', async t => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'erp-stock-missed-'));
-  t.after(() => rm(root, {force:true, recursive:true}));
-  let clock = start;
-  const schedule = createErpStockSchedule({file:path.join(root,'schedule.json'), now:() => clock,
-    notify:() => {}, execute:() => assert.fail('unexpected scheduled upload')});
-  schedule.schedule(30, 'seconds', rules, 'catalog', 'session');
-  clock = start + 20_000;
-  assert.equal(schedule.updateInterval(2,'minutes').nextAt, start + 140_000);
-  clock = start + 30_000;
+test('continuous spacing wraps to the first rule, changes while waiting and never catches up in bursts', async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-continuous-'));
+  t.after(()=>rm(root,{force:true,recursive:true}));
+  let clock=start;
+  const numbers=[];
+  const selected=[2,5,7].map(number=>({...rules[0],number}));
+  const options={file:path.join(root,'schedule.json'),notify:()=>{},now:()=>clock,execute:async job=>{
+    assert.equal(job.numbers.length,1);
+    const [number]=job.numbers;
+    numbers.push(number);
+    clock+=7500;
+    return {complete:true,rows:[{number,status:'快麦已受理'}]};
+  }};
+  const schedule=createErpStockSchedule(options);
+  assert.equal(schedule.schedule(10,selected,'catalog','session').nextAt,start);
+  const first=await schedule.runDue();
+  assert.equal(first.nextAt,start+10*minute);
+  assert.equal(first.index,1);
+  assert.equal(new Date(first.nextAt).toLocaleTimeString('en-GB',{timeZone:'Asia/Shanghai'}),'09:15:00');
+  clock=start+5*minute;
+  assert.throws(()=>schedule.updateInterval(0),/整数/);
+  assert.equal(schedule.updateInterval(20).nextAt,start+20*minute);
+  const resumed=createErpStockSchedule(options);
+  clock=start+10*minute;
+  await resumed.runDue();
+  assert.deepEqual(numbers,[2]);
+  for(const offset of [20,40,60]){
+    clock=start+offset*minute;
+    assert.equal((await resumed.runDue()).nextAt,start+(offset+20)*minute);
+  }
+  assert.deepEqual(numbers,[2,5,7,2]);
+  assert.equal(resumed.status().round.number,2);
+  clock=start+500*minute;
+  await resumed.runDue();
+  await resumed.runDue();
+  assert.deepEqual(numbers,[2,5,7,2,5]);
+  assert.equal(resumed.status().nextAt,start+520*minute);
+  resumed.cancel();
+  clock+=30*minute;
+  assert.equal(resumed.isDue(),false);
+});
+
+test('two busy retries survive restart, skip just that rule, and reset for the next round',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-retry-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  let clock=start;
+  const jobs=[];
+  const options={file:path.join(root,'schedule.json'),notify:()=>{},now:()=>clock,execute:async job=>{
+    const [number]=job.numbers;
+    jobs.push(number);
+    clock+=4000;
+    if(number===2)return {complete:false,rows:[{number,status:'等待重试'}],retry:{number,code:'20030013'}};
+    return {complete:true,rows:[{number,status:'快麦已受理'}]};
+  }};
+  let schedule=createErpStockSchedule(options);
+  schedule.schedule(20,[...rules,{...rules[0],number:5}],'catalog','session');
+  for(const retry of [1,2]){
+    const state=await schedule.runDue();
+    assert.equal(state.nextAt,clock+5*minute);
+    assert.equal(state.retry,retry);
+    schedule=createErpStockSchedule(options);
+    clock=state.nextAt-1;
+    assert.equal(schedule.isDue(),false);
+    clock++;
+  }
+  const lastAttempt=clock;
+  const skipped=await schedule.runDue();
+  assert.equal(skipped.retry,0);
+  assert.equal(skipped.index,1);
+  assert.match(skipped.results[0].status,/跳过/);
+  assert.equal(skipped.nextAt,lastAttempt+20*minute);
+  schedule=createErpStockSchedule(options);
+  clock=skipped.nextAt;
+  const finished=await schedule.runDue();
+  assert.match(finished.message,/跳过 1 条/);
+  clock=finished.nextAt;
+  const next=await schedule.runDue();
+  assert.equal(next.retry,1);
+  assert.equal(next.round.number,2);
+  assert.deepEqual(jobs,[2,2,2,5,2]);
+});
+
+test('old batch timing never triggers automatic submissions',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-legacy-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'schedule.json');
+  const nextAt=start+60*minute;
+  await writeFile(file,JSON.stringify({version:1,state:'pending',count:1,unit:'hours',intervalMs:3600000,
+    nextAt,rules,fingerprint:'catalog',session:'session'}));
+  const schedule=createErpStockSchedule({file,now:()=>start,notify:()=>{},execute:()=>assert.fail()});
+  assert.equal(schedule.status().state,'cancelled');
+  assert.equal(schedule.status().minutes,10);
+  assert.deepEqual(schedule.status().rules,rules);
+  assert.equal(schedule.isDue(),false);
   await schedule.runDue();
-  clock = start + 170_000;
-  await schedule.runDue();
-  assert.match(schedule.status().message, /已跳过/);
-  assert.equal(schedule.status().nextAt, start + 260_000);
-  assert.equal(schedule.cancel().state, 'cancelled');
-  clock = start + 260_000;
-  await schedule.runDue();
-  assert.equal(schedule.status().state, 'cancelled');
 });
 
 test('a slow batch skips overlapping rounds and resumes at the next fixed slot', async t => {
@@ -98,8 +173,8 @@ test('a slow batch skips overlapping rounds and resumes at the next fixed slot',
   const gate = new Promise(resolve => {finish = resolve;});
   const schedule = createErpStockSchedule({file:path.join(root,'schedule.json'), now:() => clock,
     notify:() => {}, execute:() => {uploads++;return gate;}});
-  schedule.schedule(30, 'seconds', rules, 'catalog', 'session');
-  clock = start + 30_000;
+  schedule.schedule(1, rules, 'catalog', 'session');
+  clock = start;
   const running = schedule.runDue();
   clock = start + 60_000;
   await schedule.runDue();
@@ -123,12 +198,12 @@ test('an incomplete or uncertain batch stops future uploads', async t => {
       uploads++;
       return {complete:false, rows:[{number:2,status:'结果待核实'}],error:'快麦反馈超时'};
     }});
-  schedule.schedule(10, 'seconds', rules, 'catalog', 'session');
+  schedule.schedule(1, rules, 'catalog', 'session');
   clock = start + 10_000;
   await schedule.runDue();
   assert.equal(schedule.status().state, 'review');
   assert.match(schedule.status().message, /快麦反馈超时/);
-  clock = start + 25_000;
+  clock = start + 120_000;
   await schedule.runDue();
   assert.equal(uploads, 1);
 });
@@ -145,19 +220,19 @@ test('a failed later round keeps the time and ownership of the previous accepted
       return {complete:true, rows:[{number:2,status:'快麦已受理'}]};
     }};
   const schedule = createErpStockSchedule(options);
-  schedule.schedule(10,'seconds',rules,'catalog','session');
+  schedule.schedule(1,rules,'catalog','session');
   clock = start + 10_000;
   const first = await schedule.runDue();
   assert.deepEqual(first.resultRound,{number:1,startedAt:start+10_000,finishedAt:start+10_200});
-  clock = start + 20_000;
+  clock = start + 70_000;
   const second = await schedule.runDue();
   assert.equal(second.state,'review');
-  assert.deepEqual(second.round,{number:2,startedAt:start+20_000});
+  assert.deepEqual(second.round,{number:2,startedAt:start+70_000});
   assert.deepEqual(second.resultRound,first.resultRound);
   assert.deepEqual(second.results,first.results);
   const reopened = createErpStockSchedule(options);
   assert.deepEqual(reopened.status(),second);
-  clock = start + 40_000;
+  clock = start + 200_000;
   assert.equal(await reopened.runDue(),undefined);
   assert.equal(attempted,2);
 });
@@ -170,7 +245,7 @@ test('stop during an upload preserves the current result and prevents the next r
   const gate = new Promise(resolve => {finish = resolve;});
   const schedule = createErpStockSchedule({file:path.join(root,'schedule.json'), now:() => clock,
     notify:() => {}, execute:() => gate});
-  schedule.schedule(1, 'seconds', rules, 'catalog', 'session');
+  schedule.schedule(1, rules, 'catalog', 'session');
   clock += 1000;
   const running = schedule.runDue();
   assert.equal(schedule.cancel().state, 'stopping');

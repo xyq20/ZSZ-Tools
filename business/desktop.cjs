@@ -52,10 +52,11 @@ function setupBusiness(win,app){
    try{
     if(updateLocked)throw Error('正在准备重启更新，请稍候');
     const data=await requestContext.run(task,()=>fn(...args));
-    const incompleteStockBatch=tool==='erp-stock-rules'&&data?.complete===false&&!data.cancelled;
+    const incompleteStockBatch=tool==='erp-stock-rules'&&
+      ((data?.complete===false&&!data.cancelled)||data?.schedule?.state==='review');
     activity.record({action,tool,ok:!incompleteStockBatch,ms:Date.now()-started,
      erpPage:task.erpPage,
-     ...(incompleteStockBatch&&{step:task.step,error:data.error||'库存规则批次未完成。'})});
+     ...(incompleteStockBatch&&{step:task.step,error:data.error||data.schedule?.message||'库存规则批次未完成。'})});
     return {ok:true,data};
    }catch(error){
     activity.record({...task,ok:false,ms:Date.now()-started,code:error.code,error:error.message});

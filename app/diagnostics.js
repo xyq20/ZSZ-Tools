@@ -269,8 +269,10 @@ function setupDiagnostics({tools,request,toast}) {
     if (currentPage) lines.push('','库存规则正在执行',currentPage);
     const stock = snapshot.stockSchedule;
     if (stock) {
-      const label = {pending:'等待下一轮',running:'执行中',stopping:'即将停止',review:'待核对',cancelled:'已停止',invalid:'记录异常'};
+      const label = {pending:'等待执行',running:'执行中',stopping:'即将停止',review:'待核对',cancelled:'已停止',completed:'已完成',invalid:'记录异常'};
       lines.push('','库存规则循环','状态 '+(label[stock.state]||'待确认'));
+      if (stock.next?.at) lines.push([stock.next.retry?'重试':'下次执行',format(stock.next.at),
+        stock.next.number && '规则编号 '+stock.next.number].filter(Boolean).join(' · '));
       if (stock.current) lines.push(`最近执行 第 ${stock.current.number} 轮 · 开始 ${format(stock.current.startedAt)}`);
       if (stock.counts) lines.push([
         stock.result ? `受理结果 第 ${stock.result.number} 轮 · 记录 ${format(stock.result.finishedAt)}` : '受理结果 旧记录未保存轮次和时间',

@@ -114,6 +114,9 @@ dialog{width:min(480px,calc(100vw - 48px));border:1px solid #e5e8ed;border-radiu
 /* Additional tools follow the project overview's existing panel and table layout. */
 .rule-filter,.heading-actions,.a-segment,.a-overview{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:12px 0}
 .rule-filter input{padding:8px 10px;margin-left:8px;border:1px solid #ced7df;border-radius:6px}
+#erp-stock-rules-timing input{width:80px}
+#erp-stock-rules-schedule-status{color:#246a52;font-weight:500;overflow-wrap:anywhere}
+#erp-stock-rules-details summary{cursor:pointer;color:#526575;font-size:13px}
 #ops .a-ops-layout,#ops .ops-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:14px}
 #ops .panel{padding:14px;background:white;border:1px solid #dfe5e8;border-radius:10px;min-width:0}
 #ops .wide{grid-column:1/-1}

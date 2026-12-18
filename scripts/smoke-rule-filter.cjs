@@ -22,7 +22,7 @@ async function check() {
   await fs.writeFile(main,`const {app,BrowserWindow,ipcMain}=require('electron');
     app.setPath('userData',${JSON.stringify(dir)});
     const rules=${JSON.stringify(rules)}; global.selections=[]; global.scheduled=null; let remembered=[];
-    ipcMain.handle('fixture',(event,id,numbers,count,unit)=>{
+    ipcMain.handle('fixture',(event,id,numbers,count)=>{
       let data=null;
       const progress=(action,done,phase,message)=>event.sender.send('fixture-progress',{
         tool:'erp-stock-rules',message,batch:{ruleBatch:{action,done,total:numbers.length,phase}}
@@ -58,10 +58,11 @@ async function check() {
       }
       if(id==='erp-stock-rules-schedule-status')data=global.scheduled;
       if(id==='erp-stock-rules-schedule-save'){
-        global.scheduled={state:'pending',count:Number(count),unit,nextAt:Date.now()+30000,rules:numbers.map(number=>rules[number-1])};data=global.scheduled;
+        global.scheduled={state:'pending',minutes:Number(count),mode:'continuous',
+          nextAt:Date.now()+30000,rules:numbers.map(number=>rules[number-1])};data=global.scheduled;
       }
       if(id==='erp-stock-rules-schedule-interval'){
-        global.scheduled={...global.scheduled,count:Number(numbers),unit:count,nextAt:Date.now()+45000};data=global.scheduled;
+        global.scheduled={...global.scheduled,minutes:Number(numbers),nextAt:Date.now()+45000};data=global.scheduled;
       }
       if(id==='erp-stock-rules-schedule-cancel'){
         global.scheduled={...global.scheduled,state:'cancelled'};data=global.scheduled;
@@ -188,22 +189,21 @@ async function check() {
     const schedule=page.getByRole('button',{name:'启用循环上传',exact:true});
     const updateInterval=page.getByRole('button',{name:'更新间隔',exact:true});
     const cancel=page.getByRole('button',{name:'停止循环',exact:true});
-    const interval=page.getByLabel('循环间隔');
-    assert.equal(await interval.inputValue(),'30');
-    assert.equal(await page.getByLabel('间隔单位').inputValue(),'minutes');
-    assert(await schedule.isEnabled());
-    await interval.fill('');
+    const gap=page.getByLabel('上传间隔（分钟）',{exact:true});
+    assert.equal(await gap.inputValue(),'10');
+    assert.equal(await page.locator('#erp-stock-rules-timing select').count(),0);
+    await gap.fill('0');
     assert(await schedule.isDisabled());
-    await interval.fill('30');
-    await page.getByLabel('间隔单位').selectOption('seconds');
-    assert(await schedule.isEnabled());
+    await gap.fill('10');
     await schedule.click();
-    await page.locator('#erp-stock-rules-schedule-status').getByText(/间隔 30 秒.*等待下一轮.*下次北京时间/).waitFor();
+    await cancel.waitFor();
+    assert.equal(await desktop.evaluate(()=>global.scheduled.minutes),10);
     assert.deepEqual(await desktop.evaluate(()=>global.scheduled.rules.map(rule=>rule.number)),[2,4]);
     assert(await updateInterval.isDisabled());
-    await interval.fill('45');
+    await gap.fill('20');
     await updateInterval.click();
-    await page.locator('#erp-stock-rules-schedule-status').getByText(/间隔 45 秒/).waitFor();
+    await page.locator('#erp-stock-rules-schedule-status').filter({hasText:'每 20 分钟一条'}).waitFor();
+    assert.equal(await desktop.evaluate(()=>global.scheduled.minutes),20);
     await cancel.click();
     await page.locator('#erp-stock-rules-schedule-status').getByText(/已停止/).waitFor();
     assert(await cancel.isHidden());

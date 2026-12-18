@@ -33,6 +33,8 @@ def execute(job):
     action = job["action"]
     if action not in {"list", "preview", "upload"}:
         raise ValueError("未知的库存规则操作。")
+    if action == "upload" and (not isinstance(job.get("numbers"), list) or len(job["numbers"]) != 1):
+        raise ValueError("每次只能上传一条库存规则。")
     if action != "list" and not job.get("session", "").startswith((ACCOUNT_FINGERPRINT_PREFIX, LEGACY_ACCOUNT_PREFIX)):
         raise RuntimeError("旧版账号核对记录已过期。请重新读取规则，再确认要执行的操作。")
     with open_browser(Path(job["profile"]), announce) as page:

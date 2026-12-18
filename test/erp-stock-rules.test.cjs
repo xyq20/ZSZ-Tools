@@ -45,7 +45,7 @@ test('inventory upload only accepts an explicit, validated selection from the ac
     runner: async (_paths, job) => {
       jobs.push(job);
       if (job.action === 'list') return {rules, fingerprint: 'fingerprint', session: 'session'};
-      return {complete: true, rows: job.numbers.map(number => ({number}))};
+      return {complete: true, rows: job.numbers.map(number => ({number,status:'快麦已受理'}))};
     },
   });
   await assert.rejects(tool.upload([2]), /先读取/);
@@ -56,14 +56,14 @@ test('inventory upload only accepts an explicit, validated selection from the ac
   assert.deepEqual(jobs.map(job => job.action), ['list']);
   await tool.preview([2]);
   response = 1;
-  assert.deepEqual(await tool.upload([2]), {complete: true, rows: [{number: 2}]});
+  assert.deepEqual(await tool.upload([2]), {complete: true, rows: [{number: 2,status:'快麦已受理'}]});
   assert.deepEqual(jobs.map(job => [job.action, job.numbers, job.fingerprint, job.session]), [
     ['list', undefined, undefined, undefined], ['preview', [2], 'fingerprint', 'session'], ['upload', [2], 'fingerprint', 'session'],
   ]);
   await assert.rejects(tool.upload([2]), /先读取/);
 });
 
-test('a schedule uses the approved rules and never starts an immediate upload', async t => {
+test('approval queues the first rule immediately without submitting inside the dialog', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-stock-approval-'));
   t.after(() => fs.rm(root, {force:true,recursive:true}));
   const rule={number:1,name:'选中规则',priority:'49',manual_status:'启用',created_at:'2026-05-14 14:48:05'};
@@ -72,7 +72,7 @@ test('a schedule uses the approved rules and never starts an immediate upload', 
   const tool=createErpStockRulesTool({
     app:{getPath:()=>root}, getCookies:async()=>[], progress:()=>{},
     dialog:{showMessageBox:async(_win,opts)=>{
-      assert.match(opts.message,/每隔 30 分钟 上传所选的 1 条规则/);
+      assert.match(opts.message,/每隔 30 分钟上传一条，循环执行所选的 1 条规则/);
       assert.match(opts.detail,/选中规则.*优先级 49/);
       return {response};
     }},
@@ -81,16 +81,16 @@ test('a schedule uses the approved rules and never starts an immediate upload', 
       return {rules:[rule],fingerprint:'catalog',session:'session'};
     },
   });
-  await assert.rejects(tool.saveSchedule([1], 30, 'minutes'), /先读取/);
+  await assert.rejects(tool.saveSchedule([1], 30), /先读取/);
   await tool.list();
-  assert.equal(await tool.saveSchedule([1], 30, 'minutes'),null);
+  assert.equal(await tool.saveSchedule([1], 30),null);
   assert.equal(tool.scheduleStatus(),null);
   response=1;
-  const saved=await tool.saveSchedule([1], 30, 'minutes');
+  const saved=await tool.saveSchedule([1], 30);
   assert.equal(saved.state,'pending');
   assert.deepEqual(saved.rules,[rule]);
   assert.equal(saved.session,undefined);
-  assert.equal(tool.updateScheduleInterval(5,'minutes').count,5);
+  assert.equal(tool.updateScheduleInterval(5).minutes,5);
   assert.deepEqual(actions,['list']);
   assert.equal(tool.cancelSchedule().state,'cancelled');
 });
@@ -125,86 +125,82 @@ test('last checked rules survive restart and follow unique enabled identities af
 
 function limited(numbers, index) {
   const status = position => position < index ? '快麦已受理' : position === index ? '等待重试' : '未处理';
-  return {complete:false, retry:{code:'20030013',number:numbers[index],seconds:180},
+  return {complete:false, retry:{code:'20030013',number:numbers[index]},
     rows:numbers.map((number,position)=>({number,status:status(position)}))};
 }
 
-async function retryFixture(t, upload, waitForRetry, progress = () => {}) {
+async function queueFixture(t, upload) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-stock-capacity-'));
   t.after(() => fs.rm(root, {force:true,recursive:true}));
-  const rules = Array.from({length:7}, (_,index)=>({number:index+1,name:`规则 ${index+1}`,
+  const rules = Array.from({length:7}, (_,index)=>({number:index+1,name:'规则 '+(index+1),
     priority:String(index+1),manual_status:'启用',created_at:'2026-01-01 00:00:00'}));
-  const tool = createErpStockRulesTool({app:{getPath:()=>root},getCookies:async()=>[],progress,
-    dialog:{showMessageBox:async()=>({response:1})},waitForRetry,
-    runner:async(_paths,job,onProgress)=>{
+  let clock=1000000;
+  const tool = createErpStockRulesTool({app:{getPath:()=>root},getCookies:async()=>[],progress:()=>{},
+    dialog:{showMessageBox:async()=>({response:1})},now:()=>clock,
+    runner:async(_paths,job)=>{
       if(job.action==='list')return {rules,fingerprint:'catalog',session:'session'};
       assert.equal(job.fingerprint,'catalog');
       assert.equal(job.session,'session');
-      return upload(job.numbers,onProgress);
+      assert.equal(job.numbers.length,1);
+      return upload(job.numbers);
     },
   });
   await tool.list();
-  return {tool, numbers:rules.map(rule=>rule.number)};
+  return {tool, next:async()=>{
+    clock=tool.scheduleStatus().nextAt;
+    return tool.runScheduled();
+  }};
 }
 
-test('capacity retry waits three minutes per rejection and resumes at the failed rule', async t => {
-  const attempts = [];
-  const waits = [];
-  const events = [];
-  const {tool,numbers} = await retryFixture(t, (pending,onProgress)=>{
-    attempts.push(pending);
-    if(attempts.length===1)onProgress({message:'已受理第 1 条',row:{number:1,status:'快麦已受理'}});
-    if(attempts.length===1)return limited(pending,5);
-    if(attempts.length===2)return limited(pending,0);
-    return {complete:true,rows:pending.map(number=>({number,status:'快麦已受理'}))};
-  }, async ms=>{waits.push(ms);}, (_message,batch)=>events.push(batch.ruleBatch));
-  const result=await tool.upload(numbers);
-  assert.deepEqual(attempts,[numbers,[6,7],[6,7]]);
-  assert.deepEqual(waits,[180000,180000]);
-  assert.equal(result.complete,true);
-  assert.deepEqual(result.rows,numbers.map(number=>({number,status:'快麦已受理'})));
-  assert(events.some(event=>event.phase==='running'&&event.done===1&&event.total===7));
-  assert.deepEqual(events.filter(event=>event.phase==='waiting').map(event=>[event.done,event.total]),[[5,7],[5,7]]);
-  assert.deepEqual(events.at(-1),{action:'upload',done:7,total:7,phase:'complete'});
-});
-
-test('session change stops the batch and keeps the accepted count', async t => {
-  const events=[];
-  let attempts=0;
-  const {tool}=await retryFixture(t, (numbers,onProgress)=>{
-    attempts++;
-    const rows=numbers.map((number,index)=>({number,status:index<4?'快麦已受理':index===4?'未提交':'未处理'}));
-    for(const row of rows.slice(0,5))onProgress({message:row.status,row});
-    return {complete:false,rows,error:'快麦会话已变化，请重新读取规则。'};
-  }, ()=>assert.fail('session changes must not retry'), (message,batch)=>events.push({message,...batch.ruleBatch}));
-  const result=await tool.upload([1,2,3,4,5,6]);
-  assert.equal(attempts,1);
-  assert.equal(result.rows[4].status,'未提交');
-  assert.equal(result.rows[5].status,'未处理');
-  assert.deepEqual(events.slice(0,5).map(event=>event.done),[0,1,2,3,4]);
-  assert.equal(events.at(-1).phase,'stopped');
-  assert.match(events.at(-1).message,/已受理 4\/6.*会话已变化/);
-});
-
-test('stopping a capacity wait keeps prior results and performs no retry', async t => {
-  let waiting;
-  const ready=new Promise(resolve=>{waiting=resolve;});
+test('one-off upload uses five-minute busy retries independent of the normal gap',async t=>{
   const attempts=[];
-  const {tool,numbers}=await retryFixture(t,pending=>{
-    attempts.push(pending);
-    return limited(pending,5);
-  }, (_ms,_value,{signal})=>new Promise((resolve,reject)=>{
-    signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
-    waiting();
-  }));
-  const inProgress=tool.upload(numbers);
-  await ready;
+  const {tool,next}=await queueFixture(t,numbers=>{
+    attempts.push(numbers[0]);
+    if(attempts.length===2||attempts.length===3)return limited(numbers,0);
+    return {complete:true,rows:[{number:numbers[0],status:'快麦已受理'}]};
+  });
+  const {schedule}=await tool.upload([2,4,6],'20');
+  assert.equal(schedule.nextAt,1000000+1200000);
+  assert.equal(schedule.mode,'once');
+  assert.deepEqual(attempts,[2]);
+  const limitedOnce=await next();
+  assert.equal(limitedOnce.nextAt,schedule.nextAt+300000);
+  assert.equal(limitedOnce.retry,1);
+  assert.equal(limitedOnce.results[0].status,'快麦已受理');
+  assert.equal(tool.updateScheduleInterval(10).nextAt,limitedOnce.nextAt);
+  const limitedTwice=await next();
+  assert.equal(limitedTwice.retry,2);
+  assert.equal(limitedTwice.nextAt,schedule.nextAt+600000);
+  const accepted=await next();
+  assert.equal(accepted.nextAt,limitedTwice.nextAt+600000);
+  assert.equal(accepted.retry,0);
+  const finished=await next();
+  assert.equal(finished.state,'completed');
+  assert.equal(tool.scheduleDue(),false);
+  assert.deepEqual(attempts,[2,4,4,4,6]);
+  assert.deepEqual(finished.results.map(row=>row.status),Array(3).fill('快麦已受理'));
+});
+
+test('session changes stop the queue and retain all earlier accepted rows',async t=>{
+  const {tool,next}=await queueFixture(t,([number])=>{
+    if(number===5)throw Error('快麦会话已变化，请重新读取规则。');
+    return {complete:true,rows:[{number,status:'快麦已受理'}]};
+  });
+  await tool.upload([1,2,3,4,5,6]);
+  for(let i=0;i<4;i++)await next();
+  const state=tool.scheduleStatus();
+  assert.equal(state.state,'review');
+  assert.equal(state.results.filter(row=>row.status==='快麦已受理').length,4);
+  assert.match(state.message,/会话已变化/);
+  assert.equal(await next(),undefined);
+});
+
+test('stopping a capacity retry preserves the current position',async t=>{
+  const {tool,next}=await queueFixture(t,numbers=>limited(numbers,0));
+  await tool.upload([1,2,3]);
   assert.equal(tool.cancelRetry(),true);
-  const result=await inProgress;
-  assert.equal(result.cancelled,true);
-  assert.deepEqual(attempts,[numbers]);
-  assert.deepEqual(result.rows.map(row=>row.status),[
-    '快麦已受理','快麦已受理','快麦已受理','快麦已受理','快麦已受理','未处理','未处理',
-  ]);
+  assert.equal(tool.scheduleStatus().state,'cancelled');
+  assert.equal(tool.scheduleStatus().results[0].status,'未提交');
+  assert.equal(await next(),undefined);
   assert.equal(tool.cancelRetry(),false);
 });

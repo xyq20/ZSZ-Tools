@@ -1,43 +1,57 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const UNITS = {
-  seconds: {ms:1000,label:'秒'},
-  minutes: {ms:60_000,label:'分钟'},
-  hours: {ms:3_600_000,label:'小时'},
-};
-const STATES = ['pending', 'running', 'stopping', 'review', 'cancelled'];
-const DUE_TOLERANCE = 5000;
+const STATES = ['pending', 'running', 'stopping', 'review', 'cancelled', 'completed'];
+const RETRY_MS = 5 * 60_000;
+const MAX_RETRIES = 2;
+const SKIPPED = '重试两次仍未受理，本轮跳过';
 const validTime = value => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime());
 const validRound = value => Number.isSafeInteger(value?.number) && value.number >= 1 && validTime(value.startedAt);
 
-function parseInterval(value, unit) {
-  if ((typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) ||
-      !Object.hasOwn(UNITS, unit)) throw Error('请输入大于 0 的整数间隔。');
-  const count = Number(value);
-  const intervalMs = count * UNITS[unit].ms;
-  if (!Number.isSafeInteger(intervalMs) || !Number.isSafeInteger(count) || count < 1) {
-    throw Error('请输入大于 0 的整数间隔。');
+function parseInterval(value=10) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) {
+    throw Error('请输入大于 0 的整数分钟数。');
   }
-  return {count, unit, intervalMs, label: `${count} ${UNITS[unit].label}`};
+  const minutes = Number(value);
+  if (!Number.isSafeInteger(minutes) || minutes < 1 || !validTime(Date.now() + minutes * 60_000)) {
+    throw Error('请输入有效的正整数分钟数。');
+  }
+  return minutes;
 }
 
 function createErpStockSchedule({file, execute, notify, now = Date.now}) {
   let plan = null;
   try {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (saved.version !== 1 || !STATES.includes(saved.state) ||
+    if (saved.version === 1) {
+      // Version 1 approved entire batches on a different cadence. Require a new start.
+      if (saved.state === 'pending') {
+        saved.state = 'cancelled';
+        saved.message = '旧版整轮定时已停止。请读取规则并确认逐条上传间隔后重新启用。';
+      }
+      Object.assign(saved, {version:2, mode:'continuous', index:0, minutes:10, retry:0});
+    }
+    if (saved.version !== 2 || !['once','continuous'].includes(saved.mode) ||
+        !Number.isSafeInteger(saved.index) || saved.index < 0 || !Number.isSafeInteger(saved.minutes) || !STATES.includes(saved.state) ||
         !validTime(saved.nextAt) ||
         (saved.results !== undefined && !Array.isArray(saved.results)) ||
         typeof saved.fingerprint !== 'string' || typeof saved.session !== 'string' ||
-        !Array.isArray(saved.rules) || !saved.rules.length ||
+        !Array.isArray(saved.rules) || !saved.rules.length || saved.index >= saved.rules.length ||
+        !Number.isInteger(saved.retry) || saved.retry < 0 || saved.retry > MAX_RETRIES ||
         saved.rules.some(rule => !Number.isSafeInteger(rule.number) || rule.number < 1 ||
           typeof rule.name !== 'string' || typeof rule.created_at !== 'string') ||
         new Set(saved.rules.map(rule => rule.number)).size !== saved.rules.length) {
       throw Error('Invalid schedule');
     }
-    const interval = parseInterval(saved.count, saved.unit);
-    if (interval.intervalMs !== saved.intervalMs) throw Error('Invalid interval');
+    parseInterval(saved.minutes);
+    if (saved.state === 'pending' && (saved.index || saved.retry)) {
+      if (!validRound(saved.round) ||
+          !validTime(saved.ruleStartedAt) || saved.resultRound?.number !== saved.round.number ||
+          !saved.rules.slice(0,saved.index).every((rule,i) =>
+            saved.results?.[i]?.number === rule.number && ['快麦已受理',SKIPPED].includes(saved.results[i].status))) {
+        throw Error('Invalid rule position');
+      }
+    }
     if (!validRound(saved.round)) delete saved.round;
     if (!validRound(saved.resultRound) || !validTime(saved.resultRound.finishedAt)) delete saved.resultRound;
     plan = ['running','stopping'].includes(saved.state)
@@ -49,8 +63,9 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
 
   function status() {
     if (!plan) return null;
-    const {state, nextAt, count, unit, rules, message, results, round, resultRound} = plan;
-    return {state, nextAt, count, unit, rules, message, results, round, resultRound};
+    const {state, nextAt, minutes, rules, message, results, round, resultRound} = plan;
+    const {mode, index, retry} = plan;
+    return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry};
   }
 
   function save(next) {
@@ -64,52 +79,88 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
     return publicState;
   }
 
-  function nextRun(intervalMs, slot = now()) {
-    const intervals = Math.max(1, Math.ceil((now() - slot) / intervalMs));
+  function nextRun(minutes, slot, earliest) {
+    const intervalMs = minutes * 60_000;
+    const intervals = Math.max(1, Math.ceil((earliest - slot) / intervalMs));
     const nextAt = slot + intervals * intervalMs;
     if (!Number.isFinite(new Date(nextAt).getTime())) throw Error('间隔太长，请缩短后重试。');
     return nextAt;
   }
 
+  function afterRule(active, result) {
+    const {rules, index, round, mode} = active;
+    const number = rules[index].number;
+    const row = result.rows?.[0];
+    if (result.rows?.length !== 1 || row?.number !== number) {
+      throw Error('快麦返回的规则编号不符，结果待核实。');
+    }
+    const stopping = plan.state === 'stopping';
+    const finishedAt = now();
+    const results = rules.map((rule, i) => {
+      if (i < index) return active.results[i];
+      return i === index ? row : {number:rule.number, status:'未处理'};
+    });
+    const next = {...active, results, resultRound:{...round, finishedAt}, retry:0};
+    if (result.retry) {
+      const retry = result.retry;
+      if (result.complete || retry.code !== '20030013' ||
+          retry.number !== number || row.status !== '等待重试') {
+        throw Error('快麦重试结果不符，请先核对。');
+      }
+      if (stopping) {
+        results[index] = {number, status:'未提交'};
+        return {...next, state:'cancelled', message:'已停止上传。'};
+      }
+      if (active.retry < MAX_RETRIES) {
+        const attempt = active.retry + 1;
+        return {...next, state:'pending', retry:attempt, nextAt:finishedAt + RETRY_MS,
+          message:`快麦任务忙，5 分钟后重试当前规则（第 ${attempt}/${MAX_RETRIES} 次）。`};
+      }
+      results[index] = {number,status:SKIPPED};
+    } else if (result.complete !== true || row.status !== '快麦已受理') {
+      return {...next, state:'review', message:result.error || '上传结果待核实，请到快麦核对。'};
+    }
+    if (stopping) return {...next, state:'cancelled', message:'本条已受理，已停止上传。'};
+    const last = index + 1 === rules.length;
+    const skipped = results.filter(item=>item.status===SKIPPED).length;
+    const summary = skipped ? `本轮已跳过 ${skipped} 条，详见受理记录。` : '';
+    if (last && mode === 'once') {
+      return {...next, state:'completed', message:summary || '本批规则均已受理。'};
+    }
+    // Anchor to the actual start of each rule. Skip missed slots instead of catching up in a burst.
+    const nextAt = nextRun(active.minutes,active.ruleStartedAt,finishedAt);
+    return {...next, state:'pending', index:last ? 0 : index + 1, nextAt,
+      message:summary || (last ? '本轮规则均已受理。' : '')};
+  }
+
   async function runDue() {
     const instant = now();
     if (plan?.state !== 'pending' || instant < plan.nextAt) return;
-    if (instant >= plan.nextAt + Math.min(DUE_TOLERANCE, plan.intervalMs)) {
-      save({...plan, nextAt:nextRun(plan.intervalMs, plan.nextAt), message:'已跳过错过的轮次，按原间隔继续。'});
-      return;
-    }
-    const round = {number:(plan.round?.number ?? 0) + 1, startedAt:instant};
-    const active = {...plan, round, state:'running', message:'正在核对快麦会话和规则清单。'};
+    const startRound = plan.index === 0 && !plan.retry;
+    const round = startRound ? {number:(plan.round?.number ?? 0) + 1, startedAt:instant} : plan.round;
+    const active = {...plan, round, ruleStartedAt:instant,
+      state:'running', message:'正在核对快麦会话和规则清单。'};
     try {
       save(active);
     } catch (error) {
-      plan = {...active, state:'review', message:'定时记录无法保存，本轮未执行。'};
+      plan = {...active, state:'review', message:'定时记录无法保存，本条未执行。'};
       notify(status());
       throw error;
     }
     let final;
     try {
       const result = await execute({
-        action: 'upload', numbers: active.rules.map(rule => rule.number),
-        fingerprint: active.fingerprint, session: active.session,
-      }, () => plan.state === 'stopping');
-      const accepted = result.rows.filter(row => row.status === '快麦已受理').length;
-      const complete = result.complete === true && accepted === active.rules.length;
-      const stopping = plan.state === 'stopping';
-      const shouldContinue = complete && !stopping;
-      const finished = complete || (stopping && result.cancelled);
-      final = {...active, results: result.rows, resultRound:{...round,finishedAt:now()},
-        state: shouldContinue ? 'pending' : finished ? 'cancelled' : 'review',
-        nextAt:shouldContinue ? nextRun(active.intervalMs, active.nextAt) : active.nextAt,
-        message: shouldContinue ? `上一轮快麦已受理 ${accepted} 条规则。` :
-          `循环已停止。本轮快麦已受理 ${accepted} 条规则。${result.error || ''}`};
+        action:'upload', numbers:[active.rules[active.index].number],
+        fingerprint:active.fingerprint, session:active.session,
+      }, {done:active.index,total:active.rules.length});
+      final = afterRule(active, result);
     } catch (error) {
-      final = {...active, state:'review', message:error.message + ' 如有规则已点击确定，请先到快麦核对。'};
+      final = {...active, state:'review', message:error.message + ' 如已点击确定，请先到快麦核对。'};
     }
     try {
       save(final);
     } catch {
-      plan = {...final, state:'review', message:final.message + ' 结果保存失败，请核对后再安排下一批。'};
+      plan = {...final, state:'review', message:'结果保存失败，请核对后再安排下一批。'};
       notify(status());
     }
     return status();
@@ -118,22 +169,27 @@ function createErpStockSchedule({file, execute, notify, now = Date.now}) {
   return {
     status,
     isDue: () => plan?.state === 'pending' && now() >= plan.nextAt,
-    schedule(value, unit, rules, fingerprint, session) {
-      const interval = parseInterval(value,unit);
-      return save({version:1, state:'pending', ...interval, nextAt:nextRun(interval.intervalMs), rules, fingerprint, session});
+    schedule(value, rules, fingerprint, session, mode='continuous') {
+      if (!['once','continuous'].includes(mode)) throw Error('无效的上传任务。');
+      if (['running','stopping'].includes(plan?.state)) throw Error('当前规则正在执行。');
+      const minutes = parseInterval(value);
+      return save({version:2, mode, minutes, index:0, retry:0, state:'pending',
+        nextAt:now(), rules, fingerprint, session});
     },
-    updateInterval(value, unit) {
-      if (plan?.state !== 'pending') throw Error('当前没有可调整的循环上传。');
-      const interval = parseInterval(value,unit);
-      if (interval.count === plan.count && unit === plan.unit) return status();
-      return save({...plan, ...interval, nextAt:nextRun(interval.intervalMs), message:'间隔已更新，从现在重新计时。'});
+    updateInterval(value) {
+      if (plan?.state !== 'pending') throw Error('当前没有可调整的上传任务。');
+      const minutes = parseInterval(value);
+      if (minutes === plan.minutes) return status();
+      const nextAt = !plan.retry && validTime(plan.ruleStartedAt) ? Math.max(now(),plan.ruleStartedAt + minutes * 60_000) : plan.nextAt;
+      return save({...plan,minutes,nextAt,message:plan.retry ? plan.message : '间隔已更新。'});
     },
     cancel() {
       if (plan?.state === 'running') {
-        return save({...plan, state:'stopping', message:'当前轮结束后停止循环。'});
+        return save({...plan, state:'stopping', message:'当前规则结束后停止。'});
       }
-      if (plan?.state !== 'pending') throw Error('当前没有等待执行的循环上传。');
-      return save({...plan, state:'cancelled', message:undefined});
+      if (plan?.state !== 'pending') throw Error('当前没有等待执行的上传任务。');
+      const results = plan.results?.map(row=>row.status==='等待重试' ? {...row,status:'未提交'} : row);
+      return save({...plan, results, state:'cancelled', retry:0, message:undefined});
     },
     runDue,
   };

@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -31,7 +32,8 @@ ACCOUNT_FINGERPRINT_PREFIX = "erp-account-v2:"
 LEGACY_ACCOUNT_PREFIX = "erp-account-v1:"
 LEGACY_HOSTS = ("erpa.superboss.cc", "erpb.superboss.cc", "erp.superboss.cc", "viperp.superboss.cc")
 UPLOAD_LIMIT_CODE = "20030013"
-CAPACITY_RETRY_SECONDS = 180
+RETRY_SECONDS = 5 * 60
+MAX_RETRIES = 2
 CSV_PATH = ROOT / "output" / "全部上传规则.csv"
 
 
@@ -498,7 +500,9 @@ def remaining_rows(selected, start):
 def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, on_row=None):
     page = panel.page
     success = page.locator(".el-message--success:visible").get_by_text("操作成功", exact=True)
-    capacity_alert = page.get_by_role("dialog").filter(has_text="已达到库存上传任务上限").filter(
+    capacity_alert = page.get_by_role("dialog").filter(
+        has_text=re.compile(r"已达到库存上传任务上限|批量库存上传任务正在执行\s*[,，]?\s*请勿重复操作")
+    ).filter(
         has_text=re.compile(rf"类型码\s*[：:]\s*{UPLOAD_LIMIT_CODE}\b")
     )
     results = []
@@ -531,7 +535,7 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
                     return {
                         "complete": False,
                         "rows": [*results, {"number": number, "status": "等待重试"}, *remaining_rows(selected, index + 1)],
-                        "retry": {"code": UPLOAD_LIMIT_CODE, "number": number, "seconds": CAPACITY_RETRY_SECONDS},
+                        "retry": {"code": UPLOAD_LIMIT_CODE, "number": number},
                     }
                 status = "快麦已受理"
             record(number, rule, status)
@@ -549,7 +553,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true", help="读取并导出所有上传规则")
     mode.add_argument("--preview", metavar="编号", help="逐条打开确认框并取消")
+    parser.add_argument("--interval-minutes", type=int, default=10, help="相邻规则间隔分钟数，默认 10")
+    parser.add_argument("--continuous", action="store_true", help="最后一条受理后按相同间隔回到第一条")
     args = parser.parse_args()
+    if args.interval_minutes < 1:
+        parser.error("间隔必须为正整数分钟。")
+    if args.continuous and (args.list or args.preview is not None):
+        parser.error("连续上传只适用于手动选择的规则。")
 
     try:
         saved_profile = toolkit_profile(Path.home())
@@ -579,16 +589,37 @@ def main():
                     except ValueError as exc:
                         print(exc)
             selected = select_rules(rules, numbers)
+            preview = args.preview is not None
+            index = 0
+            retries = 0
+            skipped = False
             while True:
-                result = run_batch(panel, selected, last_page, columns, args.preview is not None,
+                current = selected if preview else [selected[index]]
+                started = time.monotonic()
+                result = run_batch(panel, current, last_page, columns, preview,
                                    expected_session=approved_session)
                 retry = result.get("retry")
-                if retry is None:
+                if preview or (not retry and not result["complete"]):
                     break
-                start = next(index for index, (number, _) in enumerate(selected) if number == retry["number"])
-                selected = selected[start:]
-                print(f"快麦已达到上传任务上限。等待 3 分钟后从第 {retry['number']} 条规则继续。", flush=True)
-                time.sleep(retry["seconds"])
+                if retry and retries < MAX_RETRIES:
+                    retries += 1
+                    seconds = RETRY_SECONDS
+                    print(f"快麦任务忙，5 分钟后重试当前规则（第 {retries}/{MAX_RETRIES} 次）。", flush=True)
+                else:
+                    if retry:
+                        skipped = True
+                        print(f"规则 {retry['number']} 两次重试仍未受理，本轮跳过。", flush=True)
+                    retries = 0
+                    index += 1
+                    if index == len(selected):
+                        if not args.continuous:
+                            return 1 if skipped else 0
+                        index = 0
+                    interval = args.interval_minutes * 60
+                    elapsed = time.monotonic() - started
+                    seconds = max(1, math.ceil(elapsed / interval)) * interval - elapsed
+                print(f"约 {math.ceil(seconds)} 秒后处理规则 {selected[index][0]}，按 Ctrl+C 停止。", flush=True)
+                time.sleep(seconds)
                 panel = reach_rules_page(page, allow_login=False)
                 current_rules, columns, last_page = collect_rules(panel)
                 if approved_session != session_fingerprint(page) or approved_catalog != catalog_fingerprint(current_rules, page.url):

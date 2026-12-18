@@ -697,7 +697,11 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
     const result = resultRound ? {number:resultRound.number, startedAt:iso(resultRound.startedAt),
       finishedAt:iso(resultRound.finishedAt)} : null;
     const counts = Array.isArray(results) ? {accepted:results.filter(row=>row?.status==='快麦已受理').length, total:results.length} : null;
-    return {state, current, result, counts};
+    const next = state === 'pending' ? {
+      at:iso(record.nextAt), number:numberOrNull(record.rules?.[record.index]?.number),
+      retry:Boolean(record.retry),
+    } : null;
+    return {state, current, result, counts, next};
   }
 
   async function collect(full) {

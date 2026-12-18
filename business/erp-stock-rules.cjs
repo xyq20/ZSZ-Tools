@@ -1,12 +1,10 @@
 const fs = require('node:fs/promises');
 const {readFileSync, mkdirSync, writeFileSync, renameSync} = require('node:fs');
 const path = require('node:path');
-const {setTimeout: delay} = require('node:timers/promises');
 const {runtimePaths, runPython} = require('./monthly.cjs');
 const {createErpStockSchedule, parseInterval} = require('./erp-stock-schedule.cjs');
 
 const {isErpCookieDomain} = require('./kuaimai-origins.cjs');
-const CAPACITY_RETRY_SECONDS = 180;
 
 function ruleKey(rule) {
   return JSON.stringify([rule.name, String(rule.priority), rule.created_at]);
@@ -59,7 +57,7 @@ function chromeCookies(cookies) {
 }
 
 function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress, onPage = () => {}, notifySchedule = () => {},
-  runner = runPython, waitForRetry = delay}) {
+  runner = runPython, now = Date.now}) {
   const root = path.join(app.getPath('userData'), 'erp-stock-rules');
   const output = path.join(root, '全部上传规则.csv');
   const selection = path.join(root, 'last-selection.json');
@@ -73,7 +71,6 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     bridge: path.join(app.isPackaged ? process.resourcesPath : __dirname, 'erp-stock-rules-python', 'bridge.py'),
   };
   let catalog = null;
-  let retryWait = null;
 
   async function execute(job, onProgress = data => progress(data.message)) {
     const hasExisting = await fs.stat(existing).then(entry => entry.isDirectory(), () => false);
@@ -85,75 +82,15 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     }, {label: '库存规则'});
   }
 
-  async function runBatch(job, stopping = () => false) {
-    const {action, numbers} = job;
-    const preview = action === 'preview';
-    const success = preview ? '已核对并取消' : '快麦已受理';
-    const accepted = [];
-    const confirmed = new Set();
-    let pending = numbers;
-    const publish = (message, phase = 'running') => {
-      progress(message, {ruleBatch: {action, total:numbers.length, done:confirmed.size, phase}});
-    };
-    const finish = result => {
-      confirmed.clear();
-      for (const row of result.rows) if (row.status === success) confirmed.add(row.number);
-      const summary = `${preview ? '已核对' : '快麦已受理'} ${confirmed.size}/${numbers.length} 条规则。`;
-      publish(result.complete ? summary : `本批已停止。${summary}${result.error || ''}`, result.complete ? 'complete' : 'stopped');
-      return result;
-    };
-    publish(preview ? '正在准备预检…' : '正在核对快麦会话和规则清单…');
-    while (true) {
-      let result;
-      try {
-        result = await execute({...job, numbers:pending}, ({message,row}) => {
-          if (row?.status === success && pending.includes(row.number)) confirmed.add(row.number);
-          publish(message);
-        });
-      } catch (error) {
-        if (!confirmed.size || preview) {
-          publish(error.message, 'stopped');
-          throw error;
-        }
-        return finish({complete:false, error:error.message,
-          rows:numbers.map(number => ({number,status:confirmed.has(number) ? success : '结果待核实'}))});
-      }
-      if (preview || !result.retry) return finish({...result, rows:[...accepted, ...result.rows]});
-      const index = pending.indexOf(result.retry.number);
-      if (result.complete || result.retry.code !== '20030013' || result.retry.seconds !== CAPACITY_RETRY_SECONDS ||
-          index < 0 || !Array.isArray(result.rows) || result.rows.length !== pending.length ||
-          result.rows.some((row, position) => row.number !== pending[position] ||
-            row.status !== (position < index ? '快麦已受理' : position === index ? '等待重试' : '未处理'))) {
-        return finish({complete:false, error:'重试位置与快麦返回结果不符，请先核对。',
-          rows:[...accepted, ...pending.map(number => ({number,status:'结果待核实'}))]});
-      }
-      accepted.push(...result.rows.slice(0,index));
-      for (const row of accepted) confirmed.add(row.number);
-      pending = pending.slice(index);
-      if (!stopping()) {
-        const controller = new AbortController();
-        retryWait = controller;
-        publish(`快麦已达到上传任务上限。3 分钟后从规则 ${pending[0]} 继续。`, 'waiting');
-        try {
-          await waitForRetry(CAPACITY_RETRY_SECONDS * 1000, undefined, {signal:controller.signal});
-        } catch (error) {
-          if (!controller.signal.aborted) {
-            return finish({complete:false,error:error.message,rows:[...accepted,...pending.map(number=>({number,status:'未处理'}))]});
-          }
-        } finally {
-          retryWait = null;
-        }
-        if (!controller.signal.aborted && !stopping()) {
-          publish('等待完成，正在重新核对剩余规则。');
-          continue;
-        }
-      }
-      return finish({complete:false, cancelled:true, error:'已停止重试，已受理规则已保留。',
-        rows:[...accepted, ...pending.map(number => ({number,status:'未处理'}))]});
-    }
+  async function uploadOne(job, {done,total}) {
+    const publish = message => progress(message, {ruleBatch:{action:'upload', total, done, phase:'running'}});
+    publish('正在核对快麦会话和规则清单…');
+    return execute(job, data => publish(data.message));
   }
 
-  const schedule = createErpStockSchedule({file:path.join(root, 'schedule.json'), execute:runBatch, notify:notifySchedule});
+  const schedule = createErpStockSchedule({
+    file:path.join(root, 'schedule.json'), execute:uploadOne, notify:notifySchedule, now,
+  });
   const describeRules = rules => rules.map(rule => `${rule.number}. ${rule.name}（优先级 ${rule.priority} · ${rule.created_at}）`).join('\n');
 
   return {
@@ -175,27 +112,40 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     async preview(numbers) {
       if (!catalog) throw Error('请先读取库存规则。');
       selectedRules(catalog.rules, numbers);
-      return runBatch({action: 'preview', numbers, fingerprint: catalog.fingerprint, session: catalog.session});
+      let done = 0;
+      const publish = (message,phase) => progress(message,{ruleBatch:{action:'preview',total:numbers.length,done,phase}});
+      const job = {action:'preview', numbers, fingerprint:catalog.fingerprint, session:catalog.session};
+      publish('正在准备预检…','running');
+      try {
+        const result = await execute(job, ({message,row}) => {
+          if (row?.status === '已核对并取消') done++;
+          publish(message,'running');
+        });
+        done = result.rows.filter(row => row.status === '已核对并取消').length;
+        publish(result.complete ? '预检完成' : result.error, result.complete ? 'complete' : 'stopped');
+        return result;
+      } catch (error) {
+        publish(error.message,'stopped');
+        throw error;
+      }
     },
-    async upload(numbers) {
+    async upload(numbers, value) {
       if (!catalog) throw Error('请先读取库存规则。');
-      const selected = selectedRules(catalog.rules, numbers);
+      const selected = selectedRules(catalog.rules,numbers);
+      const minutes = parseInterval(value);
+      const prior = schedule.status();
+      if (['pending','running','stopping'].includes(prior?.state)) throw Error('请先停止当前上传任务。');
       const confirmation = await dialog.showMessageBox(win, {
-        type: 'question',
-        buttons: ['取消', '确认上传'],
-        defaultId: 0,
-        cancelId: 0,
-        message: `按所选的 ${selected.length} 条规则上传库存？`,
-        detail: describeRules(selected),
+        type:'question', buttons:['取消','确认上传'], defaultId:0, cancelId:0,
+        message:'按顺序上传所选的 ' + selected.length + ' 条规则？',
+        detail:'本次只执行一轮，第一条立即开始，之后每隔 ' + minutes + ' 分钟执行下一条。\n\n' + describeRules(selected),
       });
       if (confirmation.response !== 1) return null;
-      const {fingerprint, session} = catalog;
+      schedule.schedule(minutes,selected,catalog.fingerprint,catalog.session,'once');
       catalog = null;
-      try {
-        return await runBatch({action: 'upload', numbers, fingerprint, session});
-      } catch (error) {
-        throw Error(`${error.message}\n如有规则已点击确定，请先在快麦核对结果，再刷新清单。`);
-      }
+      const state = await schedule.runDue();
+      if (state?.state === 'completed') return {complete:true,rows:state.results};
+      return {schedule:state ?? schedule.status()};
     },
     async reveal() {
       await fs.access(output);
@@ -204,31 +154,28 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     scheduleStatus: schedule.status,
     scheduleDue: schedule.isDue,
     runScheduled: schedule.runDue,
-    cancelSchedule() {
-      const state = schedule.cancel();
-      if (state.state === 'stopping') retryWait?.abort();
-      return state;
-    },
+    cancelSchedule: schedule.cancel,
     cancelRetry() {
-      if (!retryWait) return false;
-      if (schedule.status()?.state === 'running') schedule.cancel();
-      retryWait.abort();
+      const current = schedule.status();
+      if (!current?.retry || current.state !== 'pending') return false;
+      schedule.cancel();
       return true;
     },
     updateScheduleInterval: schedule.updateInterval,
-    async saveSchedule(numbers, value, unit) {
+    async saveSchedule(numbers, value) {
       if (!catalog) throw Error('请先读取库存规则。');
-      const rules = selectedRules(catalog.rules, numbers);
-      const {label} = parseInterval(value,unit);
+      const rules = selectedRules(catalog.rules,numbers);
+      const minutes = parseInterval(value);
       const replacing = schedule.status()?.state === 'pending';
       const result = await dialog.showMessageBox(win, {
         type:'question', buttons:['取消', '启用循环'], defaultId:0, cancelId:0,
-        message:`每隔 ${label} 上传所选的 ${rules.length} 条规则？`,
-        detail:[replacing ? '这会替换当前的循环上传。' : '',
-          '首轮在一个间隔后启动。之后按固定间隔上传下列全部规则，上一轮仍在执行时跳过重叠轮次。请保持电脑唤醒、工具箱运行及快麦登录。', describeRules(rules)].filter(Boolean).join('\n\n'),
+        message:`每隔 ${minutes} 分钟上传一条，循环执行所选的 ${rules.length} 条规则？`,
+        detail:[replacing ? '将替换当前任务，从第一条重新开始。' : '',
+          '第一条立即开始，最后一条之后按相同间隔回到第一条，直到停止。',
+          '请保持电脑唤醒、工具箱运行及快麦登录。', describeRules(rules)].filter(Boolean).join('\n\n'),
       });
       if (result.response !== 1) return null;
-      return schedule.schedule(value, unit, rules, catalog.fingerprint, catalog.session);
+      return schedule.schedule(minutes,rules,catalog.fingerprint,catalog.session);
     },
   };
 }

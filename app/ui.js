@@ -285,17 +285,20 @@ function filterErpRules(){
 }
 function refreshErpRulesActions(locked){
  const count=checkedErpRules().length;
- const timing=erpRuleField('schedule-count');
- const unit=erpRuleField('schedule-unit').value;
- const validInterval=timing.value!==''&&timing.validity.valid;
+ const gap=erpRuleField('gap-count');
  const waiting=erpSchedule?.state==='pending';
+ const once=erpSchedule?.mode==='once'&&['pending','running','stopping'].includes(erpSchedule.state);
+ const validGap=/^\d+$/.test(gap.value)&&gap.validity.valid;
+ erpRuleField('schedule-save').hidden=once;
+ erpRuleField('timing-hint').textContent=(once?'本次只执行一轮。':
+   '启用循环后立即上传第一条，最后一条之后按相同间隔回到第一条。')+
+   '请保持电脑唤醒、工具箱运行及快麦登录。';
  erpRuleField('preview').disabled=locked||!erpRulesReady||!count;
- erpRuleField('upload').disabled=locked||!erpRulesReady||!count;
+ erpRuleField('upload').disabled=locked||waiting||!erpRulesReady||!count||!validGap;
  erpRuleField('upload').textContent=count?`上传所选库存（${count} 条）`:'上传所选库存';
  erpRuleField('reveal').disabled=locked||!erpRules;
- erpRuleField('schedule-save').disabled=locked||!erpRulesReady||!count||!validInterval;
- erpRuleField('schedule-interval').disabled=locked||!waiting||!validInterval||
-  (Number(timing.value)===erpSchedule.count&&unit===erpSchedule.unit);
+ erpRuleField('schedule-save').disabled=locked||!erpRulesReady||!count||!validGap;
+ erpRuleField('schedule-interval').disabled=locked||!waiting||!validGap||Number(gap.value)===erpSchedule.minutes;
  erpRuleField('schedule-cancel').disabled=erpStopping||!['pending','running'].includes(erpSchedule?.state);
  for(const input of erpRuleField('table').querySelectorAll('input')){
   input.disabled=locked||!erpRulesReady||input.dataset.manual!=='启用';
@@ -308,26 +311,53 @@ function renderErpSchedule(schedule){
  const list=erpRuleField('schedule-rules');
  status.hidden=!schedule;
  list.replaceChildren();
- list.hidden=!schedule?.rules?.length;
+ erpRuleField('details').hidden=!schedule?.rules?.length;
  const waiting=schedule?.state==='pending';
  erpRuleField('schedule-cancel').hidden=!['pending','running'].includes(schedule?.state);
  erpRuleField('schedule-interval').hidden=!waiting;
  erpRuleField('schedule-save').textContent=waiting?'替换循环规则':'启用循环上传';
+ erpRuleField('schedule-cancel').textContent=schedule?.mode==='once'?'停止上传':'停止循环';
  if(schedule){
-  if(schedule.count&&(schedule.count!==previous?.count||schedule.unit!==previous?.unit)){
-   erpRuleField('schedule-count').value=String(schedule.count);
-   erpRuleField('schedule-unit').value=schedule.unit;
+  if(schedule.minutes&&schedule.minutes!==previous?.minutes){
+   erpRuleField('gap-count').value=String(schedule.minutes);
   }
-  const unit={seconds:'秒',minutes:'分钟',hours:'小时'}[schedule.unit];
-  const state={pending:'等待下一轮',running:'执行中',stopping:'即将停止',review:'请核对结果',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
+  const index=schedule.index??0;
+  const target=schedule.rules?.[index];
+  const starting=waiting&&!index&&!schedule.retry;
+  const label={pending:schedule.retry?'等待重试':starting?(schedule.round?'等待下一轮':'等待开始'):'等待下一条',running:'执行中',
+   stopping:'即将停止',review:'请核对结果',completed:'已完成',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
   const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
    day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
   const next=waiting?'下次北京时间 '+clock.format(schedule.nextAt):'';
-  const round=schedule.round&&!waiting?`第 ${schedule.round.number} 轮`:'';
-  const resultLabel=schedule.resultRound?`下方结果为第 ${schedule.resultRound.number} 轮（${clock.format(schedule.resultRound.finishedAt)}）`
-   :schedule.results?.length?'下方为旧版保存的结果（未记录轮次和时间）':'';
-  status.textContent=[schedule.count&&`间隔 ${schedule.count} ${unit}`,state,round,next,schedule.message,resultLabel].filter(Boolean).join(' · ');
+  const round=schedule.round&&schedule.mode!=='once'?'第 '+(schedule.round.number+(starting?1:0))+' 轮':'';
+  const current=target&&(waiting||schedule.state==='running')?(waiting&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
+  const gap=schedule.minutes?'每 '+schedule.minutes+' 分钟一条':'';
+  status.textContent=[gap,label,round,current,next,schedule.message].filter(Boolean).join(' · ');
   const results=new Map((schedule.results||[]).map(row=>[row.number,row.status]));
+  const summary=erpRuleField('details').querySelector('summary');
+  summary.textContent=schedule.resultRound?'第 '+schedule.resultRound.number+' 轮受理记录（北京时间 '+clock.format(schedule.resultRound.finishedAt)+'）':
+   results.size?'旧版保存的结果（未记录轮次和时间）':'查看任务规则';
+  if(schedule.rules?.length){
+   const active=schedule.state==='running'||schedule.state==='stopping';
+   const done=active?index:[...results.values()].filter(value=>value==='快麦已受理').length;
+   const phase=schedule.retry&&waiting?'waiting':schedule.state==='review'?'stopped':schedule.state;
+   renderErpRuleProgress({action:'upload',total:schedule.rules.length,done,phase});
+   erpRuleField('batch-label').textContent=starting&&results.size?'上一轮上传进度':'上传进度';
+   if(!active)erpRuleField('progress').textContent='';
+   if(erpRules){
+    const matches=schedule.rules.every(rule=>{
+     const item=erpRules[rule.number-1];
+     return item&&item.name===rule.name&&item.created_at===rule.created_at&&String(item.priority)===String(rule.priority);
+    });
+    if(matches){
+     const rows=erpRuleField('table').querySelectorAll('tbody tr');
+     for(const rule of erpRules){
+      rule.result=active&&schedule.resultRound?.number!==schedule.round?.number?'':results.get(rule.number)||'';
+      if(rows[rule.number-1])rows[rule.number-1].lastElementChild.textContent=rule.result;
+     }
+    }
+   }
+  }
   for(const rule of schedule.rules||[]){
    const row=document.createElement('li');
    row.textContent=[`${rule.name}（优先级 ${rule.priority} · ${rule.created_at}）`,results.get(rule.number)].filter(Boolean).join(' · ');
@@ -382,11 +412,12 @@ for(const action of ['preview','upload']){
   if(!erpRulesReady||!numbers.length)return;
   run('erp-stock-rules',async()=>{
    let result;
-   try{result=await call('erp-stock-rules-'+action,numbers);}
+   try{result=await call('erp-stock-rules-'+action,numbers,erpRuleField('gap-count').value);}
    catch(error){if(action==='upload')erpRulesReady=false;throw error;}
    if(!result){erpRuleField('progress').textContent='已取消提交。';return;}
    const erpRulesSubmitted=action==='upload';
    if(erpRulesSubmitted)erpRulesReady=false;
+   if(result.schedule){renderErpSchedule(result.schedule);return;}
    const statuses=new Map(result.rows.map(item=>[item.number,item.status]));
    for(const rule of erpRules)rule.result=statuses.get(rule.number)||'';
    renderErpRules(numbers);
@@ -405,19 +436,13 @@ erpRuleField('retry-cancel').addEventListener('click',async event=>{
  catch(error){erpRuleField('progress').textContent=error.message;}
  finally{button.disabled=false;}
 });
-erpRuleField('schedule-count').addEventListener('input',refreshActions);
-erpRuleField('schedule-unit').addEventListener('change',refreshActions);
-erpRuleField('schedule-save').addEventListener('click',()=>{
- const numbers=checkedErpRules();
- const count=erpRuleField('schedule-count').value;
- const unit=erpRuleField('schedule-unit').value;
- run('erp-stock-rules',async()=>{
-  const schedule=await call('erp-stock-rules-schedule-save',numbers,count,unit);
-  if(schedule)renderErpSchedule(schedule);
- });
-});
+erpRuleField('gap-count').addEventListener('input',refreshActions);
+erpRuleField('schedule-save').addEventListener('click',()=>run('erp-stock-rules',async()=>{
+ const schedule=await call('erp-stock-rules-schedule-save',checkedErpRules(),erpRuleField('gap-count').value);
+ if(schedule)renderErpSchedule(schedule);
+}));
 erpRuleField('schedule-interval').addEventListener('click',()=>run('erp-stock-rules',async()=>{
- const schedule=await call('erp-stock-rules-schedule-interval',erpRuleField('schedule-count').value,erpRuleField('schedule-unit').value);
+ const schedule=await call('erp-stock-rules-schedule-interval',erpRuleField('gap-count').value);
  renderErpSchedule(schedule);
 }));
 erpRuleField('schedule-cancel').addEventListener('click',async()=>{
