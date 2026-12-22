@@ -1,6 +1,6 @@
 {
   "name": "team-toolkit",
-  "version": "0.4.95",
+  "version": "0.4.98",
   "private": true,
   "main": "bootstrap.cjs",
   "scripts": {

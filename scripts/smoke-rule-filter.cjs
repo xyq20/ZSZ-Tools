@@ -159,7 +159,20 @@ async function check() {
     assert.match(await queue.first().innerText(),/NRL089/);
     await grip.press('ArrowDown');
     assert.match(await queue.last().innerText(),/NRL089/);
-    await grip.press('ArrowUp');
+    await queue.last().getByText('NRL089').dragTo(queue.first());
+    assert.match(await queue.first().innerText(),/NRL089/);
+    await queue.first().getByText('NRL089').dragTo(queue.last());
+    assert.match(await queue.last().innerText(),/NRL089/);
+    await page.keyboard.press('ArrowUp');
+    assert.match(await queue.first().innerText(),/NRL089/);
+    assert.deepEqual(await queue.locator('strong').allTextContents(),['1','2']);
+    const columns=await page.evaluate(()=>['.rule-order-columns','#erp-stock-rules-queue li'].map(selector=>
+      [...document.querySelector(selector).children].map(cell=>Math.round(cell.getBoundingClientRect().right))));
+    assert.deepEqual(columns[0],columns[1],'Order headings should line up with their columns');
+    const handle=await queue.first().evaluate(row=>({name:row.lastElementChild.className,
+      inset:row.getBoundingClientRect().right-row.lastElementChild.getBoundingClientRect().right}));
+    assert.equal(handle.name,'rule-grip','The drag handle should be the last column');
+    assert(handle.inset>16,'A macOS overlay scrollbar covers 16px and must not catch a press on the drag handle');
     await page.getByRole('button',{name:'保存顺序'}).click();
     await search.fill('2');
     assert(await first.first().isChecked());

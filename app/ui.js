@@ -275,38 +275,53 @@ function saveErpOrder(){
  });
 }
 const erpQueue=erpRuleField('queue');
+const erpQueueView=erpQueue.parentElement;
 const erpOrderDialog=erpRuleField('order');
+const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
+
+function slideErpRow(row,shift){
+ if(shift&&!reducedMotion.matches)row.animate({transform:['translateY('+shift+'px)','none']},{duration:150,easing:'ease-out'});
+}
+
+// Unlike scrollIntoView, layout offsets are not skewed by a slide that is still running.
+function revealErpRow(row){
+ const lowest=row.offsetTop+row.offsetHeight-erpQueueView.clientHeight;
+ erpQueueView.scrollTop=Math.min(row.offsetTop-erpQueue.offsetTop,Math.max(lowest,erpQueueView.scrollTop));
+}
 
 function moveErpRule(from,to){
  if(to<0||to>=erpDraft.length||from===to)return;
+ const rows=[...erpQueue.children];
+ const tops=rows.map(row=>row.offsetTop);
  erpDraft.splice(to,0,...erpDraft.splice(from,1));
- const row=erpQueue.children[from];
- erpQueue.insertBefore(row,erpQueue.children[to+(from<to?1:0)]||null);
- Array.from(erpQueue.children).forEach((item,i)=>item.firstElementChild.textContent=i+1);
+ erpQueue.insertBefore(rows[from],rows[to+(from<to?1:0)]||null);
+ Array.from(erpQueue.children).forEach((row,i)=>row.querySelector('strong').textContent=i+1);
+ rows.forEach((row,i)=>{if(row!==erpDrag?.row)slideErpRow(row,tops[i]-row.offsetTop);});
 }
 
 function positionErpDrag(){
  const drag=erpDrag;
- const bounds=erpQueue.getBoundingClientRect();
- const y=Math.min(bounds.bottom-1,Math.max(bounds.top+1,drag.y));
- const target=document.elementFromPoint(bounds.left+bounds.width/2,y)?.closest('li');
- if(target?.parentElement===erpQueue && target!==drag.row){
-  const from=erpDraft.indexOf(drag.number);
-  const to=Array.prototype.indexOf.call(erpQueue.children,target);
-  const rect=target.getBoundingClientRect();
-  const middle=rect.top+rect.height/2;
-  if(from<to ? y>=middle-1 : y<=middle+1)moveErpRule(from,to);
+ const view=erpQueueView.getBoundingClientRect();
+ const top=view.top+erpQueue.offsetTop,bottom=view.bottom;
+ const card=Math.max(top,Math.min(bottom-drag.height,drag.y-drag.offset));
+ // The row lands where its card covers most, measured on the list without that row so the target cannot flicker.
+ let to=0,rest=card-erpQueue.getBoundingClientRect().top;
+ for(const row of erpQueue.children){
+  if(row===drag.row)continue;
+  if(rest<=row.offsetHeight/2)break;
+  rest-=row.offsetHeight;
+  to++;
  }
- drag.ghost.style.top=Math.max(bounds.top,Math.min(bounds.bottom-drag.height,y-drag.offset))+'px';
- drag.ghost.firstElementChild.textContent=drag.row.firstElementChild.textContent;
- const edge=40;
- const speed=Math.max(0,y-bounds.bottom+edge)-Math.max(0,bounds.top+edge-y);
- if(speed && drag.moved && !drag.frame){
+ moveErpRule(erpDraft.indexOf(drag.number),to);
+ drag.ghost.style.top=card+'px';
+ drag.ghost.querySelector('strong').textContent=to+1;
+ // Scroll only the way the pointer has travelled, so picking up a row beside an edge keeps the list still.
+ const edge=40,y=Math.min(bottom,Math.max(top,drag.y));
+ const speed=drag.y>drag.from?Math.max(0,y-bottom+edge):drag.y<drag.from?-Math.max(0,top+edge-y):0;
+ if(speed&&!drag.frame){
   drag.frame=requestAnimationFrame(()=>{
    drag.frame=0;
-   const before=erpQueue.scrollTop;
-   erpQueue.scrollTop+=Math.sign(speed)*Math.ceil(Math.abs(speed)/3);
-   if(erpQueue.scrollTop!==before)positionErpDrag();
+   erpQueueView.scrollTop+=Math.sign(speed)*Math.ceil(Math.abs(speed)/3);
   });
  }
 }
@@ -314,21 +329,25 @@ function positionErpDrag(){
 function finishErpDrag(commit){
  if(!erpDrag)return;
  const drag=erpDrag;
+ const dropped=drag.ghost.getBoundingClientRect().top;
  erpDrag=null;
  cancelAnimationFrame(drag.frame);
  drag.ghost.remove();
  drag.row.classList.remove('is-moving');
  if(!commit)moveErpRule(erpDraft.indexOf(drag.number),drag.start);
  if(erpQueue.hasPointerCapture(drag.id))erpQueue.releasePointerCapture(drag.id);
- drag.row.scrollIntoView({block:'nearest'});
+ revealErpRow(drag.row);
+ if(commit)slideErpRow(drag.row,dropped-drag.row.getBoundingClientRect().top);
+ drag.row.querySelector('.rule-grip').focus({preventScroll:true});
 }
 
 erpQueue.onpointerdown=event=>{
- const grip=event.target.closest('.rule-grip');
- if(!grip||erpDrag||event.button!==0||!event.isPrimary)return;
+ // Touch drags by the grip only, leaving the rest of the row free to scroll the list.
+ const row=event.target.closest(event.pointerType==='touch'?'.rule-grip':'li')?.closest('li');
+ if(!row||erpDrag||event.button!==0||!event.isPrimary)return;
  event.preventDefault();
- const row=grip.closest('li');
- const number=Number(grip.value);
+ const number=Number(row.querySelector('.rule-grip').value);
+ revealErpRow(row);
  const rect=row.getBoundingClientRect();
  const ghost=row.cloneNode(true);
  ghost.classList.add('rule-ghost');
@@ -341,14 +360,16 @@ erpQueue.onpointerdown=event=>{
  // Capture on the list so moving the row between siblings does not end the gesture.
  erpQueue.setPointerCapture(event.pointerId);
  erpDrag={row,ghost,number,start:erpDraft.indexOf(number),id:event.pointerId,
-  y:event.clientY,offset:event.clientY-rect.top,height:rect.height,frame:0};
+  y:event.clientY,from:event.clientY,offset:event.clientY-rect.top,height:rect.height,frame:0};
  positionErpDrag();
 };
 erpQueue.onpointermove=event=>{
  if(erpDrag?.id!==event.pointerId)return;
- erpDrag.moved=true;
  erpDrag.y=event.clientY;
  positionErpDrag();
+};
+erpQueueView.onscroll=()=>{
+ if(erpDrag)positionErpDrag();
 };
 erpQueue.onpointerup=event=>{
  if(erpDrag?.id===event.pointerId)finishErpDrag(true);
@@ -390,7 +411,7 @@ function showErpQueue(){
    const from=erpDraft.indexOf(number);
    moveErpRule(from,from+(event.key==='ArrowUp'?-1:1));
    grip.focus({preventScroll:true});
-   row.scrollIntoView({block:'nearest'});
+   revealErpRow(row);
   };
   row.append(rank,name,code,priority,grip);
   erpQueue.append(row);
@@ -400,7 +421,7 @@ erpRuleField('sort').onclick=()=>{
  erpDraft=checkedErpRules();
  showErpQueue();
  erpOrderDialog.showModal();
- erpQueue.scrollTop=0;
+ erpQueueView.scrollTop=0;
 };
 erpRuleField('discard').onclick=()=>erpRuleField('order').close();
 erpRuleField('apply').onclick=()=>{

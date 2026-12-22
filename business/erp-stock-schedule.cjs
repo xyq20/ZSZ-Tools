@@ -3,8 +3,11 @@ const path = require('node:path');
 
 const STATES = ['pending', 'running', 'stopping', 'review', 'cancelled', 'completed'];
 const RETRY_MS = 5 * 60_000;
-const MAX_RETRIES = 2;
-const SKIPPED = '重试两次仍未受理，本轮跳过';
+const MAX_RETRIES = 5;
+const SKIPPED = `重试 ${MAX_RETRIES} 次仍未受理，本轮跳过`;
+// Saved rounds keep the wording of the limit they were skipped under.
+const isSkipped = status => /^重试.+次仍未受理，本轮跳过$/.test(status);
+const busyMessage = attempt => `快麦任务忙，5 分钟后重试当前规则（第 ${attempt}/${MAX_RETRIES} 次）。`;
 const validTime = value => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime());
 const validRound = value => Number.isSafeInteger(value?.number) && value.number >= 1 && validTime(value.startedAt);
 
@@ -58,9 +61,11 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       if (!validRound(saved.round) ||
           !validTime(saved.ruleStartedAt) || saved.resultRound?.number !== saved.round.number ||
           !saved.rules.slice(0,saved.index).every((rule,i) =>
-            saved.results?.[i]?.number === rule.number && ['快麦已受理',SKIPPED].includes(saved.results[i].status))) {
+            saved.results?.[i]?.number === rule.number &&
+            (saved.results[i].status === '快麦已受理' || isSkipped(saved.results[i].status)))) {
         throw Error('Invalid rule position');
       }
+      if (saved.retry) saved.message = busyMessage(saved.retry);
     }
     if (!validRound(saved.round)) delete saved.round;
     if (!validRound(saved.resultRound) || !validTime(saved.resultRound.finishedAt)) delete saved.resultRound;
@@ -123,8 +128,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       }
       if (active.retry < MAX_RETRIES) {
         const attempt = active.retry + 1;
-        return {...next, state:'pending', retry:attempt, nextAt:finishedAt + RETRY_MS,
-          message:`快麦任务忙，5 分钟后重试当前规则（第 ${attempt}/${MAX_RETRIES} 次）。`};
+        return {...next, state:'pending', retry:attempt, nextAt:finishedAt + RETRY_MS, message:busyMessage(attempt)};
       }
       results[index] = {number,status:SKIPPED};
     } else if (result.complete !== true || row.status !== '快麦已受理') {
@@ -144,7 +148,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
   function advance(next, finishedAt) {
     const {rules,index,mode,results} = next;
     const last = index + 1 === rules.length;
-    const skipped = results.filter(item=>item.status===SKIPPED).length;
+    const skipped = results.filter(item=>isSkipped(item.status)).length;
     const summary = skipped ? `本轮已跳过 ${skipped} 条，详见受理记录。` : '';
     if (last && mode === 'once') {
       return {...next, state:'completed', message:summary || '本批规则均已受理。'};

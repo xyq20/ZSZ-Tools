@@ -13,7 +13,7 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -35,6 +35,10 @@ UPLOAD_LIMIT_CODE = "20030013"
 RETRY_SECONDS = 5 * 60
 MAX_RETRIES = 2
 CSV_PATH = ROOT / "output" / "全部上传规则.csv"
+
+
+class PersonNeeded(RuntimeError):
+    """The ERP shows a page that needs a person, so a browser without a window cannot continue."""
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,14 @@ def is_rules_page(url):
     )
 
 
+def is_spare_tab(url):
+    # A run that met an expired login leaves its tab on the login page. Reuse it instead of adding one each time.
+    parts = urlsplit(url)
+    return url in {"about:blank", "chrome://newtab/", "chrome://new-tab-page/"} or (
+        is_erp_location(parts) and parts.path == "/login.html"
+    )
+
+
 def browser_page(context, *, owns_browser):
     pages = context.pages
     existing = next((tab for tab in pages if is_rules_page(tab.url)), None)
@@ -101,18 +113,41 @@ def browser_page(context, *, owns_browser):
         existing.bring_to_front()
         return existing, False
     if owns_browser:
-        blank = next((tab for tab in pages if tab.url in {
-            "about:blank", "chrome://newtab/", "chrome://new-tab-page/",
-        }), None)
-        if blank:
-            return blank, False
+        spare = next((tab for tab in pages if is_spare_tab(tab.url)), None)
+        if spare:
+            spare.bring_to_front()
+            return spare, False
     return context.new_page(), True
 
 
+def leave_local_network_undecided(context, page):
+    # The ERP looks for print software on this computer. Without a window Chrome refuses that and remembers the refusal in
+    # the profile, and the ERP then keeps covering the page with a notice, in later windows too. Undecided access stays
+    # blocked, but nothing is remembered and the ERP shows no notice.
+    cdp = context.new_cdp_session(page)
+    for name in ("local-network-access", "local-network", "loopback-network"):
+        with suppress(Error):  # Not every Chrome version knows all three names.
+            cdp.send("Browser.setPermission", {"permission": {"name": name}, "setting": "prompt"})
+
+
+def maximize(context, page):
+    # A background run saves its own small window size in the profile, and the next window would open with it.
+    with suppress(Error):
+        cdp = context.new_cdp_session(page)
+        window = cdp.send("Browser.getWindowForTarget")["windowId"]
+        for state in ("normal", "maximized"):
+            cdp.send("Browser.setWindowBounds", {"windowId": window, "bounds": {"windowState": state}})
+
+
 @contextmanager
-def open_browser(profile=None, announce=print):
+def open_browser(profile=None, announce=print, *, background=False):
     profile = profile or ROOT / ".runtime" / "chrome"
-    announce("正在打开快麦独立 Chrome…")
+    announce("正在后台连接快麦…" if background else "正在打开快麦独立 Chrome…")
+    if background:
+        # Chrome's own default without a window is about 800 px wide. Give the ERP a desktop-sized page.
+        view = {"headless": True, "viewport": {"width": 1920, "height": 1080}, "args": ["--restore-last-session"]}
+    else:
+        view = {"headless": False, "no_viewport": True, "args": ["--start-maximized", "--restore-last-session"]}
     with sync_playwright() as playwright:
         browser = toolkit_debug_browser(playwright, profile)
         if browser:
@@ -128,18 +163,18 @@ def open_browser(profile=None, announce=print):
             context = playwright.chromium.launch_persistent_context(
                 profile,
                 channel="chrome",
-                headless=False,
-                no_viewport=True,
                 ignore_default_args=["--use-mock-keychain", "--password-store=basic", "about:blank"],
-                args=["--start-maximized", "--restore-last-session"],
+                **view,
             )
         except Error as exc:
             raise RuntimeError("无法打开快麦专用 Chrome。请检查 Chrome 是否已安装，以及快麦专用窗口是否正被其他任务占用。") from exc
-        try:
-            page, _ = browser_page(context, owns_browser=True)
-            yield page
-        finally:
-            context.close()
+        # Playwright closes Chrome when this block ends. On macOS, Chrome starts its updater after about 19 seconds,
+        # and context.close() would wait for the updater without a limit.
+        page, _ = browser_page(context, owns_browser=True)
+        leave_local_network_undecided(context, page)
+        if not background:
+            maximize(context, page)
+        yield page
 
 
 def matches_request(response, path):
@@ -151,7 +186,7 @@ def matches_request(response, path):
     )
 
 
-def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True, on_page=None):
+def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True, on_page=None, timeout=180):
     list_status_by_host = {}
     last_report = None
     login_reuse = "profile"
@@ -183,7 +218,7 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
     announced_login = False
     redirects = 0
     next_navigation = 0
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + timeout
     page.on("response", on_response)
     try:
         report(urlsplit(page.url), "opening")
@@ -239,7 +274,7 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
                     login_reuse = "required"
                     report(parts, "login")
                     if not allow_login:
-                        raise RuntimeError("快麦需要重新登录。请点击‘读取规则’，在专用 Chrome 登录后核对当前账号。")
+                        raise PersonNeeded("快麦需要重新登录。请点击‘读取规则’，在专用 Chrome 登录后核对当前账号。")
                     if not tried_saved_login:
                         fields = page.locator("#login-company,#login-account,#login-password")
                         if fields.evaluate_all("fields => fields.length === 3 && fields.every(e => e.value.trim())"):
@@ -274,7 +309,7 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
         raise RuntimeError(f"快麦页面无法打开{detail}，请重新读取规则。") from None
     finally:
         page.remove_listener("response", on_response)
-    raise RuntimeError("等待登录或上传规则页面加载超时。请确认当前账号有库存上传规则权限。")
+    raise PersonNeeded("等待登录或上传规则页面加载超时。请确认当前账号有库存上传规则权限。")
 
 
 def read_page(panel, expected_page, previous_rows=None):
@@ -560,6 +595,8 @@ def watch_task(job, report):
             job["profile"], channel="chrome", headless=True,
             ignore_default_args=["--use-mock-keychain", "--password-store=basic"])
         page = context.new_page() if browser else context.pages[0]
+        if not browser:
+            leave_local_network_undecided(context, page)
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=30000)
             deadline = time.monotonic() + 480
@@ -591,10 +628,9 @@ def watch_task(job, report):
                     time.sleep(0.5)
             return {"cancelled": True}
         finally:
+            # As in open_browser, Playwright closes a browser that this function started.
             if browser:
                 page.close()
-            else:
-                context.close()
 
 
 def confirm_upload(page, dialog, success, capacity_alert):

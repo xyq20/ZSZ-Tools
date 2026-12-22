@@ -109,7 +109,7 @@ test('continuous spacing wraps to the first rule, changes while waiting and neve
   assert.equal(resumed.isDue(),false);
 });
 
-test('two busy retries survive restart, skip just that rule, and reset for the next round',async t=>{
+test('five busy retries survive restart, skip just that rule, and reset for the next round',async t=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'stock-retry-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   let clock=start;
@@ -123,10 +123,11 @@ test('two busy retries survive restart, skip just that rule, and reset for the n
   }};
   let schedule=createErpStockSchedule(options);
   schedule.schedule(20,[...rules,{...rules[0],number:5}],'catalog','session');
-  for(const retry of [1,2]){
+  for(const retry of [1,2,3,4,5]){
     const state=await schedule.runDue();
     assert.equal(state.nextAt,clock+5*minute);
     assert.equal(state.retry,retry);
+    assert.match(state.message,new RegExp(`第 ${retry}/5 次`));
     schedule=createErpStockSchedule(options);
     clock=state.nextAt-1;
     assert.equal(schedule.isDue(),false);
@@ -136,7 +137,7 @@ test('two busy retries survive restart, skip just that rule, and reset for the n
   const skipped=await schedule.runDue();
   assert.equal(skipped.retry,0);
   assert.equal(skipped.index,1);
-  assert.match(skipped.results[0].status,/跳过/);
+  assert.equal(skipped.results[0].status,'重试 5 次仍未受理，本轮跳过');
   assert.equal(skipped.nextAt,lastAttempt+20*minute);
   schedule=createErpStockSchedule(options);
   clock=skipped.nextAt;
@@ -146,7 +147,32 @@ test('two busy retries survive restart, skip just that rule, and reset for the n
   const next=await schedule.runDue();
   assert.equal(next.retry,1);
   assert.equal(next.round.number,2);
-  assert.deepEqual(jobs,[2,2,2,5,2]);
+  assert.deepEqual(jobs,[2,2,2,2,2,2,5,2]);
+});
+
+test('a round saved under the former two-retry limit continues with five',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-former-limit-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'schedule.json');
+  const selected=[2,5].map(number=>({...rules[0],number}));
+  await writeFile(file,JSON.stringify({version:2,mode:'continuous',minutes:10,byProgress:false,index:1,retry:2,
+    state:'pending',nextAt:start,ruleStartedAt:start-5*minute,rules:selected,fingerprint:'catalog',session:'session',
+    round:{number:3,startedAt:start-30*minute},resultRound:{number:3,startedAt:start-30*minute,finishedAt:start-5*minute},
+    results:[{number:2,status:'重试两次仍未受理，本轮跳过'},{number:5,status:'等待重试'}],
+    message:'快麦任务忙，5 分钟后重试当前规则（第 2/2 次）。'}));
+  let clock=start,busy=true;
+  const schedule=createErpStockSchedule({file,now:()=>clock,notify:()=>{},execute:async()=>busy
+    ?{complete:false,rows:[{number:5,status:'等待重试'}],retry:{number:5,code:'20030013'}}
+    :{complete:true,rows:[{number:5,status:'快麦已受理'}]}});
+  assert.equal(schedule.status().state,'pending');
+  assert.match(schedule.status().message,/第 2\/5 次/);
+  const waiting=await schedule.runDue();
+  assert.match(waiting.message,/第 3\/5 次/);
+  busy=false;
+  clock=waiting.nextAt;
+  const finished=await schedule.runDue();
+  assert.match(finished.message,/跳过 1 条/);
+  assert.equal(finished.index,0);
 });
 
 test('old batch timing never triggers automatic submissions',async t=>{

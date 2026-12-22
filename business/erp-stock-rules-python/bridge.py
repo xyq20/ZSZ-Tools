@@ -7,10 +7,14 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from upload_rules import (
-    ACCOUNT_FINGERPRINT_PREFIX, LEGACY_ACCOUNT_PREFIX, account_fingerprint, catalog_fingerprint,
+    ACCOUNT_FINGERPRINT_PREFIX, LEGACY_ACCOUNT_PREFIX, PersonNeeded, account_fingerprint, catalog_fingerprint,
     collect_rules, export_rules, open_browser, reach_rules_page, read_account, run_batch, select_rules,
     session_fingerprint, verify_approval, watch_task,
 )
+
+PAGE_SECONDS = 180
+# Nobody can see an unexpected page in the background, so reading moves on to a window sooner.
+BACKGROUND_READ_SECONDS = 60
 
 
 def send(kind, data):
@@ -39,9 +43,21 @@ def execute(job):
         raise ValueError("每次只能上传一条库存规则。")
     if action != "list" and not job.get("session", "").startswith((ACCOUNT_FINGERPRINT_PREFIX, LEGACY_ACCOUNT_PREFIX)):
         raise RuntimeError("旧版账号核对记录已过期。请重新读取规则，再确认要执行的操作。")
-    with open_browser(Path(job["profile"]), announce) as page:
-        panel = reach_rules_page(page, announce, job.get("cookies", ()), allow_login=action == "list",
-                                 on_page=report_page)
+    try:
+        return run(job, background=True)
+    except PersonNeeded:
+        # Only the person who clicked "读取规则" gets a window. Previews and uploads stop and report instead.
+        if action != "list":
+            raise
+    return run(job, background=False)
+
+
+def run(job, *, background):
+    action = job["action"]
+    timeout = BACKGROUND_READ_SECONDS if background and action == "list" else PAGE_SECONDS
+    with open_browser(Path(job["profile"]), announce, background=background) as page:
+        panel = reach_rules_page(page, announce, job.get("cookies", ()), allow_login=not background,
+                                 on_page=report_page, timeout=timeout)
         account = read_account(page)
         session = account_fingerprint(account)
         rules, columns, last_page = collect_rules(panel)
