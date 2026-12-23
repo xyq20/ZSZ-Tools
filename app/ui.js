@@ -509,9 +509,10 @@ function renderErpSchedule(schedule){
    day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
   const next=waiting&&!tracking?'下次北京时间 '+clock.format(schedule.nextAt):'';
   const round=schedule.round&&schedule.mode!=='once'?'第 '+(schedule.round.number+(starting?1:0))+' 轮':'';
-  const current=target&&(waiting||schedule.state==='running')?(waiting&&!tracking&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
+  const current=target&&(waiting||schedule.state==='running'||schedule.state==='review')?(waiting&&!tracking&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
   const gap=schedule.byProgress?'进度达 80% 继续':schedule.minutes?'每 '+schedule.minutes+' 分钟一条':'';
-  status.textContent=[gap,tracking?'任务中心 '+schedule.percent+'%':label,round,current,next,schedule.message].filter(Boolean).join(' · ');
+  const paused=schedule.state==='review'&&schedule.percent!=null?'最后进度 '+schedule.percent+'%':'';
+  status.textContent=[gap,tracking?'任务中心 '+schedule.percent+'%':label,round,current,paused,next,schedule.message].filter(Boolean).join(' · ');
   const results=new Map((schedule.results||[]).map(row=>[row.number,row.status]));
   const summary=erpRuleField('details').querySelector('summary');
   summary.textContent=schedule.resultRound?'第 '+schedule.resultRound.number+' 轮受理记录（北京时间 '+clock.format(schedule.resultRound.finishedAt)+'）':

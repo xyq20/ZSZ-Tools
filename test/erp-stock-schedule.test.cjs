@@ -341,3 +341,28 @@ test('wrong task or cancellation during a poll never allows the next upload',asy
     assert(!scheduler.isDue());
   }
 });
+
+test('an accepted rule that cannot bind keeps the review stage across restarts without resubmission',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-review-'));
+  t.after(()=>rm(root,{force:true,recursive:true}));
+  let clock=start;
+  let calls=0;
+  const options={file:path.join(root,'schedule.json'),now:()=>clock,notify:()=>{},
+    execute:async()=>{
+      calls++;
+      clock+=10000;
+      return {complete:false,error:'已受理，进度待核实。',rows:[{number:2,status:'快麦已受理'}]};
+    }};
+  const scheduler=createErpStockSchedule(options);
+  scheduler.schedule('progress',rules,'catalog','session');
+  const state=await scheduler.runDue();
+  assert.equal(state.state,'review');
+  assert.equal(state.reviewStep,'bind');
+  assert.equal(state.reviewAt,clock);
+  assert.equal(state.ruleStartedAt,start);
+  const restored=createErpStockSchedule(options);
+  clock+=600000;
+  await restored.runDue();
+  assert.deepEqual(restored.status(),state);
+  assert.equal(calls,1);
+});

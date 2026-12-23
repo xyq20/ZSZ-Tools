@@ -3,7 +3,7 @@
 // Never require('electron') here: Electron objects are injected so that plain
 // `node --test` can exercise every probe with stand-ins. Nothing in
 // createDiagnostics writes, spawns, decrypts, opens a browser or uses the
-// network; the only write in this module is createActivity's failure log.
+// network; the only write in this module is createActivity's bounded local logs.
 const nodePath = require('node:path');
 
 const KB = 1024, MB = 1024 * KB;
@@ -12,7 +12,8 @@ const KB = 1024, MB = 1024 * KB;
 const STATE_MAX_BYTES = 16 * MB;
 const TOOL_PREFIXES = ['erp-stock-rules', 'taobao-reminders', 'taobao-stock', 'taobao-soutu', 'return-rate', 'monthly', 'report', 'price', 'sycm', 'taobao'];
 const TOOL_KEYS = ['report', 'price', 'monthly', 'return-rate', 'taobao', 'taobao-reminders', 'taobao-stock', 'sycm', 'taobao-soutu'];
-const QUIET_SUCCESS = new Set(['return-rate-status', 'taobao-reminders-status']);
+const QUIET_SUCCESS = new Set(['return-rate-status', 'taobao-reminders-status',
+  'taobao-settings', 'taobao-history', 'taobao-soutu-history']);
 const ERP_DOMAIN = /(^|\.)(superboss\.cc|kuaimai\.com)$/;
 const JOB_NAME = /^\d{8}_\d{6}_[0-9a-f]{8}$/;
 const RUN_NAME = /^\d{4}-\d{2}-\d{2}-/;
@@ -171,7 +172,67 @@ function fileReader(fs) {
 // ---------------------------------------------------------------- activity
 const processStartedAt = new Date(Date.now() - process.uptime()*1000).toISOString();
 
-function createActivity({directory, redact = createRedactor(), persist = true, limit = 40, maxBytes = 256 * KB,
+// Only store controlled fields. Never serialize an IPC payload, schedule or Error object.
+function stockTrace(value) {
+  if (!isObject(value)) return null;
+  const trace = {};
+  for (const key of ['number','position','total','round','retry','minutes','percent']) {
+    if (Number.isFinite(value[key]) && value[key]>=0) trace[key]=value[key];
+  }
+  if (['submit','watch','bind'].includes(value.phase)) trace.phase=value.phase;
+  if (['retry','accepted','watching','advanced','skipped','review','cancelled'].includes(value.outcome)) trace.outcome=value.outcome;
+  if (typeof value.byProgress==='boolean') trace.byProgress=value.byProgress;
+  if (value.nextAt && iso(value.nextAt)) trace.nextAt=iso(value.nextAt);
+  if (typeof value.accepted==='boolean') trace.accepted=value.accepted;
+  return trace;
+}
+
+function stockRunEvidence(before, after) {
+  if (!before || !after) return null;
+  const index=before.index, number=before.rules?.[index]?.number;
+  const tracking=before.percent!=null;
+  const row=after.results?.[index];
+  const matches=row?.number===number && after.round && after.round.number===after.resultRound?.number;
+  const retry=after.state==='pending' && after.retry>0;
+  const outcome=after.state==='review'?'review':after.state==='cancelled'?'cancelled':retry?'retry':
+    matches && row.status?.includes('跳过')?'skipped':after.percent!=null?'watching':
+    tracking?'advanced':matches && row.status==='快麦已受理'?'accepted':undefined;
+  return stockTrace({number,position:index+1,total:before.rules?.length,round:after.round?.number,
+    phase:tracking?'watch':after.reviewStep||'submit',outcome,byProgress:before.byProgress,
+    minutes:before.minutes,retry:retry?after.retry:before.retry,percent:matches?row.percent:null,
+    accepted:matches && row.status==='快麦已受理'?true:undefined,
+    nextAt:after.state==='pending' && after.percent==null?after.nextAt:null});
+}
+
+// Keep the latest incidents and the events leading up to each, even on a noisy machine.
+function groupHistory(rows) {
+  const projects=new Map(), seen=new Set();
+  for (const row of rows.sort((a,b)=>b.at.localeCompare(a.at))) {
+    if (row.id && seen.has(row.id)) continue;
+    if (row.id) seen.add(row.id);
+    const candidate=row.tool||toolOf(row.action);
+    const tool=TOOL_PREFIXES.includes(candidate)?candidate:'toolkit';
+    if (!projects.has(tool)) projects.set(tool,[]);
+    projects.get(tool).push(row);
+  }
+  return [...projects].map(([tool,events])=>{
+    const incidents=new Map(), timeline=new Set(events.slice(0,32));
+    for (const [index,row] of events.entries()) {
+      if (row.ok) continue;
+      const key=JSON.stringify([row.action,row.code||'',row.message||row.error,row.stock?.phase,row.stock?.number,
+        row.version||'',row.source||'',row.erpPage?.stage,row.erpPage?.listStatus]);
+      const prior=incidents.get(key);
+      if (prior) { prior.count++; prior.firstAt=row.at; }
+      else if (incidents.size<10) {
+        incidents.set(key,{...row,count:1,firstAt:row.at,prior:events.slice(index+1,index+4).filter(e=>e.ok)});
+        timeline.add(row);
+      }
+    }
+    return {tool,events:[...timeline],incidents:[...incidents.values()]};
+  });
+}
+
+function createActivity({directory, version, redact = createRedactor(), persist = true, limit = 40, maxBytes = 256 * KB,
   fs = require('node:fs/promises')} = {}) {
   const entries = [];
   const enabled = Boolean(persist && directory);
@@ -181,15 +242,18 @@ function createActivity({directory, redact = createRedactor(), persist = true, l
   const clean = (text, max) => { try { return redact(text, max); } catch { return ''; } };
   let queue = Promise.resolve();
 
-  async function append(line) {
-    await fs.mkdir(directory, {recursive: true, mode: 0o700});
-    const info = await io.stat(file);
-    if (info && info.size > maxBytes) await fs.rename(file, previous);
-    await fs.appendFile(file, line, {mode: 0o600});
+  const folder=enabled?nodePath.join(directory,'projects'):null;
+  const projectFile=(tool,old=false)=>nodePath.join(folder,tool+(old?'.1':'')+'.jsonl');
+  let writeFailed=false;
+  async function append(target, backup, line) {
+    await fs.mkdir(nodePath.dirname(target), {recursive: true, mode: 0o700});
+    const info = await io.stat(target);
+    if (info && info.size + Buffer.byteLength(line) > maxBytes) await fs.rename(target, backup);
+    await fs.appendFile(target, line, {mode: 0o600});
   }
 
   // Never receives IPC arguments: callers pass only names, outcome and timing.
-  function record({action, tool, ok, ms, error, step, code, erpPage} = {}) {
+  function record({action, tool, ok, ms, error, step, code, erpPage, stock, stack, trail} = {}) {
     try {
       const name = String(action ?? '').slice(0, 80);
       if (ok && QUIET_SUCCESS.has(name)) return;
@@ -197,26 +261,34 @@ function createActivity({directory, redact = createRedactor(), persist = true, l
         ms: typeof ms === 'number' && Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : null};
       const page = entry.tool === 'erp-stock-rules' && erpPageEvidence(erpPage);
       if (page) entry.erpPage = page;
+      if (version) entry.version=clean(version,30);
+      if (entry.tool==='erp-stock-rules' && stock) entry.stock=stockTrace(stock);
+      entry.id = require('node:crypto').randomUUID();
       if (!entry.ok) {
-        entry.id = require('node:crypto').randomUUID();
-        entry.error = clean(error == null ? '' : String(error), 300);
+        const frames=String(stack||'').split('\n').slice(1).map(line=>line.match(/[/\\]([\w.-]+\.[cm]?js:\d+:\d+)\)?$/)?.[1]).filter(Boolean);
+        if (frames.length) entry.source=frames.slice(0,3).join(' ← ');
+        if (trail?.length) entry.trail=trail.slice(-4).map(item=>clean(item,140));
+        entry.error = clean(error == null ? '' : String(error), 900);
         if (step) entry.step = clean(step,180);
-        if (code != null) entry.code = clean(String(code),64);
       }
+      if (code != null) entry.code = clean(String(code),64);
       entries.push(entry);
       if (entries.length > limit) entries.splice(0, entries.length - limit);
-      if (!entry.ok && enabled) {
-        const {error: message, ok: ignored, ...fields} = entry;
-        const line = JSON.stringify({...fields, message}) + '\n';
-        queue = queue.then(() => append(line)).catch(() => {});
+      if (enabled) {
+        const key=TOOL_PREFIXES.includes(entry.tool)?entry.tool:'toolkit';
+        const {error: message, ok, ...fields}=entry;
+        const line=JSON.stringify({...fields,ok,message})+'\n';
+        const failed=()=>{writeFailed=true;};
+        queue=queue.then(()=>append(projectFile(key),projectFile(key,true),line)).catch(failed);
+        if (!ok) queue=queue.then(()=>append(file,previous,JSON.stringify({...fields,message})+'\n')).catch(failed);
       }
-    } catch {}
+    } catch {writeFailed=true;}
   }
 
   const recent = () => entries.slice().reverse().map(entry => ({...entry}));
   const memoryErrors = () => entries.filter(entry => !entry.ok).reverse().slice(0, 30)
     .map(({ok, error, ...fields}) => ({...fields, message: error ?? ''}));
-  function parse(text) {
+  function parse(text, history=false) {
     const result = [];
     for (const line of text.split(/\r?\n/).reverse()) {
       if (!line.trim()) continue;
@@ -224,12 +296,15 @@ function createActivity({directory, redact = createRedactor(), persist = true, l
         const value = JSON.parse(line);
         const at = isObject(value) ? iso(value.at) : null;
         if (!at) continue;
-        const tool = String(value.tool ?? '').slice(0, 40);
+        const tool = String(value.tool || toolOf(value.action)).slice(0, 40);
         const page = tool === 'erp-stock-rules' && erpPageEvidence(value.erpPage);
         result.push({at, action: String(value.action ?? '').slice(0, 80), tool,
           ...(page && {erpPage:page}),
+          ...(history && {ok:value.ok===true,version:clean(value.version,30),source:clean(value.source,160),
+            ...(tool==='erp-stock-rules' && value.stock && {stock:stockTrace(value.stock)}),
+            ...(Array.isArray(value.trail) && {trail:value.trail.slice(-4).map(item=>clean(item,140))})}),
           id: clean(value.id,64), step:clean(value.step,180), code:clean(value.code,64),
-          ms: Number.isFinite(value.ms) ? value.ms : null, message: clean(String(value.message ?? ''), 300)});
+          ms: Number.isFinite(value.ms) ? value.ms : null, message: clean(String(value.message ?? ''), 900)});
       } catch {}
     }
     return result;
@@ -245,7 +320,18 @@ function createActivity({directory, redact = createRedactor(), persist = true, l
     return current.slice(0, 30);
   }
 
-  return {record, recent, errors, flush: () => queue};
+  async function history() {
+    if (!enabled) return {projects:groupHistory(recent())};
+    await waitUpTo(queue,300);
+    const paths=[...TOOL_PREFIXES,'toolkit'].flatMap(tool=>[projectFile(tool),projectFile(tool,true)]);
+    let incomplete=writeFailed;
+    const files=await Promise.all([...paths,file,previous].map(async target=>{
+      try {return parse(await io.readTail(target,maxBytes),true);}
+      catch(error) {if(error.code!=='ENOENT')incomplete=true;return [];}
+    }));
+    return {projects:groupHistory([...recent(),...files.flat()]),incomplete};
+  }
+  return {record, recent, errors, history, flush: () => queue};
 }
 
 // ---------------------------------------------------------------- read-only IPC
@@ -686,7 +772,7 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
     if (!isObject(value)) return null;
     const tool = String(value.tool ?? '');
     const page = tool === 'erp-stock-rules' && erpPageEvidence(value.erpPage);
-    return {action: String(value.action ?? ''), tool, since: numberOrNull(value.since), ...(page && {erpPage:page})};
+    return {action: String(value.action ?? ''), tool, since: numberOrNull(value.since), ...(value.step && {step:clean(value.step,180)}), ...(page && {erpPage:page})};
   }
 
   function stockScheduleEvidence() {
@@ -703,7 +789,26 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
       at:iso(record.nextAt), number:numberOrNull(record.rules?.[record.index]?.number),
       retry:Boolean(record.retry),
     } : null;
-    return {state, current, result, counts, next};
+    const evidence = {state, current, result, counts, next};
+    if (state === 'review') {
+      const rule = record.rules?.[record.index];
+      const row = round && round.number === resultRound?.number
+        ? results?.find(item=>item.number===rule?.number) : null;
+      const step = record.reviewStep || (record.percent != null ? 'watch'
+        : row?.status==='快麦已受理' && record.byProgress ? 'bind' : 'unknown');
+      // Never export the catalog, operator, task payload, cookies or browser call log.
+      let reason = String(record.message || '').split(/[\r\n]/,1)[0];
+      for (const item of record.rules || []) {
+        if (item.name) reason=reason.replaceAll(item.name,'[规则]');
+      }
+      evidence.review = {
+        number:numberOrNull(rule?.number), position:Number.isSafeInteger(record.index)?record.index+1:null,
+        step, at:iso(record.reviewAt), startedAt:iso(record.ruleStartedAt),
+        percent:numberOrNull(record.percent), reason:clean(reason,240),
+        mode:record.byProgress?'进度达 80% 继续':record.minutes?'固定间隔 '+record.minutes+' 分钟':null,
+      };
+    }
+    return evidence;
   }
 
   async function collect(full) {
@@ -720,6 +825,7 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
     if (full) {
       Object.assign(tasks, {
         app: appInfo, runtime: () => runtimeProbe(ctx), update: () => updateProbe(ctx), facts: () => factsProbe(ctx),
+        history: async () => activity?.history?.() ?? null,
         errors: async () => activity && typeof activity.errors === 'function' ? await activity.errors() : [],
         logs: () => logsProbe(ctx),
       });
@@ -747,10 +853,14 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
         logins: logins(tools, facts),
         stockSchedule: stockScheduleEvidence(),
         activity: attempt(() => activity && typeof activity.recent === 'function' ? activity.recent() : [], []),
+        history: pick('history',()=>({incomplete:true,projects:[]})),
         errors: pick('errors', () => []),
         logs: {...pick('logs', error => ({startup: null, install: null, error})), events},
         paths: {userData: root, logs: nodePath.join(root, 'logs'), updates: nodePath.join(root, 'updates')},
       });
+    }
+    if (full && !result.history?.projects?.length) {
+      result.history = {incomplete:result.history?.incomplete,projects:groupHistory([...result.activity,...result.errors])};
     }
     result.incomplete = incomplete;
     return scrub(result);
@@ -769,4 +879,4 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
   };
 }
 
-module.exports = {toolOf, createRedactor, createActivity, createDiagnostics, registerReadOnly, erpPageEvidence};
+module.exports = {groupHistory, stockRunEvidence, toolOf, createRedactor, createActivity, createDiagnostics, registerReadOnly, erpPageEvidence};

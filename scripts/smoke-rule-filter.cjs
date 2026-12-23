@@ -28,14 +28,21 @@ async function check() {
         tool:'erp-stock-rules',message,batch:{ruleBatch:{action,done,total:numbers.length,phase}}
       });
       if(id==='ops-snapshot')data={generatedAt:'2026-11-24T06:05:00Z',processStartedAt:'2026-11-24T06:00:00Z',
-        stockSchedule:{state:'review',current:{number:2,startedAt:'2026-11-24T06:02:00Z'},
+        stockSchedule:{state:'review',review:{position:1,number:18,step:'watch',percent:63,
+          reason:'原任务查询超时',at:'2026-11-24T06:03:30Z'},current:{number:2,startedAt:'2026-11-24T06:02:00Z'},
           result:{number:1,startedAt:'2026-11-24T06:01:00Z',finishedAt:'2026-11-24T06:01:30Z'},counts:{accepted:2,total:2}},
         logins:[],activity:[],errors:[
+          ...Array.from({length:7},(_,i)=>({id:'repeat-'+i,at:'2026-11-24T06:04:0'+i+'Z',
+            tool:'taobao-reminders',action:'taobao-reminders-scheduled',message:'飞书待核实'})),
           {id:'fixture-task',at:'2026-11-24T06:03:00Z',tool:'report',action:'report-query',step:'查询月份',ms:240,code:'ETIMEDOUT',message:'请求超时'},
           {at:'2026-11-24T06:02:30Z',tool:'erp-stock-rules',action:'erp-stock-rules-scheduled',message:'读取失败',
             erpPage:{host:'erpb.superboss.cc',stage:'rules_page',listStatus:503,loginReuse:'restored'}},
           {at:'2026-11-23T06:00:00Z',action:'price-save',message:'旧版错误'}],
         logs:{events:'2026-11-24T06:03:00.000Z · 自动 · 0.4.63 · checking → current · 处理耗时 737 ms',installTarget:'0.4.63',install:'已确认主窗口'},tools:{taobao:{records:{unknown:1}}},runtime:{}};
+      if(id==='ops-snapshot'){
+        const {groupHistory}=require(${JSON.stringify(path.join(project,'business/diagnostics.cjs'))});
+        data.history={projects:groupHistory(data.errors)};
+      }
       if(id==='erp-stock-rules-list')data=rules.map(rule=>({...rule,selected:remembered.includes(rule.number),order:remembered.indexOf(rule.number)}));
       if(id==='erp-stock-rules-selection-save')remembered=numbers;
       if(id==='erp-stock-rules-preview'){
@@ -136,8 +143,20 @@ async function check() {
     await page.locator('#ops-copy').click();
     await page.waitForFunction(()=>Boolean(window.testSummary));
     const summary=await page.evaluate(()=>window.testSummary);
-    assert.match(summary,/本次运行失败[\s\S]*14:03:00[\s\S]*fixture-task[\s\S]*查询月份[\s\S]*ETIMEDOUT[\s\S]*历史失败[\s\S]*旧版错误/);
-    assert.match(summary,/本次运行更新记录[\s\S]*正在检查 → 当前已是最新版本[\s\S]*目标 v0.4.63/);
+    assert.match(summary,/本次运行失败[\s\S]*14:03:00[\s\S]*ETIMEDOUT[\s\S]*查询月份[\s\S]*fixture-task[\s\S]*历史失败[\s\S]*旧版错误/);
+    assert.doesNotMatch(summary,/本次运行更新记录|已确认主窗口|登录与配置|检查 → 当前已是最新版本/);
+    assert.match(summary,/共 7 次/);
+    assert.equal(summary.split('飞书待核实').length,2);
+    assert.match(await page.locator('#ops-install-log').textContent(),/正在检查 → 当前已是最新版本/);
+    await page.locator('[data-ops-view="all"]').click();
+    await page.locator('[data-copy-project="erp-stock-rules"]').click();
+    await page.waitForFunction(()=>window.testSummary.includes('原任务查询超时')&&!window.testSummary.includes('飞书'));
+    const projectLog=await page.evaluate(()=>window.testSummary);
+    assert.match(projectLog,/库存规则批量上传[\s\S]*读取失败/);
+    assert.doesNotMatch(projectLog,/fixture-task|旧版错误/);
+    assert.match(summary,/规则编号 18 · 跟进已受理任务 · 最后进度 63%/);
+    assert.match(summary,/暂停原因 · 原任务查询超时/);
+    assert.match(summary,/暂停 .*14:03:30/);
     assert.match(summary,/最近执行 第 2 轮 · 开始 .*14:02:00/);
     assert.match(summary,/受理结果 第 1 轮 · 记录 .*14:01:30 · 快麦已受理 2\/2 条/);
     assert.match(summary,/快麦域名 erpb\.superboss\.cc · 页面阶段 规则页 · 规则列表接口 HTTP 503 · 工具箱登录记录已复用/);

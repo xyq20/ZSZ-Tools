@@ -394,12 +394,17 @@ test('stock diagnostics keep page stage and result round without copying secrets
  assert.deepEqual(disk[1].erpPage,{host:'erpb.superboss.cc',stage:'rules_page',listStatus:503,loginReuse:'restored'});
  const stamp=Date.UTC(2026,11,2,1);
  const {diagnostics}=setup(root,{getRunning:()=>({tool:'erp-stock-rules',action:'erp-stock-rules-list',since:stamp,erpPage:page}),
-  extra:{stockSchedule:()=>({state:'review',round:{number:2,startedAt:stamp+3600000},
+  extra:{stockSchedule:()=>({state:'review',index:0,byProgress:true,percent:51,reviewAt:stamp+3610000,
+   message:'PRIVATE_RULE 进度待核实 token=PRIVATE',round:{number:2,startedAt:stamp+3600000},
    resultRound:{number:1,startedAt:stamp,finishedAt:stamp+12000},
-   results:[{number:1,status:'快麦已受理'}],rules:[{name:'PRIVATE_RULE'}]})}});
+   results:[{number:1,status:'快麦已受理'}],rules:[{number:7,name:'PRIVATE_RULE'}]})}});
  const snapshot=await diagnostics.snapshot();
  assert.deepEqual(snapshot.running.erpPage,disk[1].erpPage);
  assert.equal(snapshot.stockSchedule.current.number,2);
+ assert.equal(snapshot.stockSchedule.review.number,7);
+ assert.equal(snapshot.stockSchedule.review.percent,51);
+ assert.equal(snapshot.stockSchedule.review.step,'watch');
+ assert.match(snapshot.stockSchedule.review.reason,/进度待核实/);
  assert.deepEqual(snapshot.stockSchedule.result,{number:1,startedAt:'2026-12-02T01:00:00.000Z',finishedAt:'2026-12-02T01:00:12.000Z'});
  assert.deepEqual(snapshot.stockSchedule.counts,{accepted:1,total:1});
  assert.ok(!JSON.stringify(snapshot).includes('PRIVATE'));
@@ -424,7 +429,7 @@ test('activity skips quiet status calls, never stores arguments, redacts and rot
  for(let i=0;i<12;i++)activity.record({action:'sycm-start',tool:'sycm',ok:false,ms:i,error:`第 ${i} 次失败`});
  await activity.flush();
  const names=(await fs.readdir(directory)).sort();
- assert.deepEqual(names,['toolkit-errors.1.log','toolkit-errors.log']);
+ assert.deepEqual(names,['projects','toolkit-errors.1.log','toolkit-errors.log']);
  const errors=await activity.errors();
  assert.ok(errors.length>0&&errors.length<=30);assert.equal(errors[0].message,'第 11 次失败');
  assert.ok(errors.every((e,i)=>i===0||e.at<=errors[i-1].at));
@@ -437,4 +442,50 @@ test('activity skips quiet status calls, never stores arguments, redacts and rot
  const limited=createActivity({directory:quiet,redact,persist:false,limit:3});
  for(let i=0;i<5;i++)limited.record({action:'report-query',tool:'report',ok:true,ms:i});
  assert.equal(limited.recent().length,3);
+});
+
+test('project logs survive restart, de-duplicate the global log, and retain failures before unrelated reminders',async t=>{
+ const directory=await temporary(t);
+ await put(directory,'toolkit-errors.1.log',JSON.stringify({at:'2026-01-01T00:00:00Z',id:'legacy',action:'report-query',message:'旧版超时'})+'\n');
+ const activity=createActivity({directory,version:'0.4.99'});
+ const scheduled={action:'erp-stock-rules-scheduled',tool:'erp-stock-rules'};
+ activity.record({...scheduled,ok:true,stock:{outcome:'retry',retry:1,number:18,token:'PRIVATE'},code:'20030013'});
+ activity.record({...scheduled,ok:false,ms:10500,error:'超时 token=PRIVATE',stock:{phase:'bind',number:18,accepted:true},
+  stack:'Error: PRIVATE\n    at process (C:\\Users\\PRIVATE\\app\\desktop.cjs:45:9)',trail:['连接','cookie=PRIVATE']});
+ for(let i=0;i<65;i++)activity.record({action:'taobao-reminders-scheduled',tool:'taobao-reminders',ok:false,error:'飞书待核实'});
+ await activity.flush();
+ const disk=createActivity({directory});
+ assert.ok((await disk.errors()).every(row=>row.tool==='taobao-reminders'));
+ const history=await disk.history();
+ assert.equal(history.incomplete,false);
+ const stock=history.projects.find(p=>p.tool===scheduled.tool);
+ assert.equal(stock.events.length,2);
+ assert.equal(stock.incidents[0].source,'desktop.cjs:45:9');
+ assert.equal(stock.incidents[0].stock.accepted,true);
+ assert.equal(stock.incidents[0].prior[0].code,'20030013');
+ assert.equal(stock.incidents[0].version,'0.4.99');
+ assert.equal(history.projects.find(p=>p.tool==='report').incidents[0].message,'旧版超时');
+ assert.equal(history.projects.find(p=>p.tool==='taobao-reminders').incidents[0].count,65);
+ assert.doesNotMatch(JSON.stringify(history),/PRIVATE/);
+ assert.doesNotMatch(await fs.readFile(path.join(directory,'projects','erp-stock-rules.jsonl'),'utf8'),/PRIVATE/);
+});
+
+test('stock trace keeps submitted index across advancement and distinguishes retry, pause and skip',()=>{
+ const {stockRunEvidence}=require('../business/diagnostics.cjs');
+ const before={index:0,rules:[{number:18,name:'PRIVATE'},{number:3}],byProgress:true,retry:1};
+ const after={state:'pending',round:{number:1},resultRound:{number:1},results:[{number:18,status:'等待重试'}],retry:2};
+ assert.equal(stockRunEvidence(before,after).outcome,'retry');
+ after.retry=0;
+ after.results[0].status='重试 5 次仍未受理，本轮跳过';
+ assert.equal(stockRunEvidence(before,after).outcome,'skipped');
+ after.results[0].status='快麦已受理';
+ const trace=stockRunEvidence(before,{...after,state:'review',reviewStep:'bind'});
+ assert.equal(trace.accepted,true);
+ assert.equal(trace.phase,'bind');
+ assert.doesNotMatch(JSON.stringify(trace),/PRIVATE/);
+ after.results[0].percent=83;
+ const advanced=stockRunEvidence({...before,percent:71},{...after,index:1});
+ assert.equal(advanced.number,18);
+ assert.equal(advanced.percent,83);
+ assert.equal(advanced.outcome,'advanced');
 });

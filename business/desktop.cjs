@@ -7,7 +7,7 @@ const {requestInErpPage,validatePayload,waitForPage}=require('./erp-page.cjs');
 const {SCM_ORIGIN}=require('./kuaimai-origins.cjs');
 const {restoreWindow,bindLoginWindow}=require('./windows.cjs');
 const {AsyncLocalStorage}=require('node:async_hooks');
-const {toolOf,createRedactor,createActivity,createDiagnostics,registerReadOnly,erpPageEvidence}=require('./diagnostics.cjs');
+const {stockRunEvidence,toolOf,createRedactor,createActivity,createDiagnostics,registerReadOnly,erpPageEvidence}=require('./diagnostics.cjs');
 function setupBusiness(win,app){
  let selected=null,priceResult=null,reportResult=null,busy=false,updateLocked=false;const loginWindows=new Map();
  const origins={price:'https://vipscm.superboss.cc',report:'https://viperp.superboss.cc',monthly:'https://erpa.superboss.cc'};
@@ -16,10 +16,21 @@ function setupBusiness(win,app){
   get report(){return session.fromPartition('persist:toolkit-erp');}
  };
  const sessions={get monthly(){return erpSessions.report;},get price(){return erpSessions.price;},get report(){return erpSessions.report;}};
- const progress=(tool,message,batch)=>{const task=requestContext.getStore();if(task?.tool===tool)task.step=redact(message,180);if(!win.isDestroyed())win.webContents.send('business-progress',{tool,message,batch});};
+ const progress=(tool,message,batch)=>{
+  const task=requestContext.getStore();
+  if(task?.tool===tool && message && !batch?.schedule){
+   const step=redact(message,180);
+   if(task.step!==step){
+    task.step=step;
+    if(running?.tool===tool && running.action===task.action)running.step=step;
+    if(tool!=='erp-stock-rules')task.trail=[...(task.trail||[]),step].slice(-4);
+   }
+  }
+  if(!win.isDestroyed())win.webContents.send('business-progress',{tool,message,batch});
+ };
  const requestContext=new AsyncLocalStorage();
  const redact=createRedactor({home:app.getPath('home')});
- const activity=createActivity({directory:path.join(app.getPath('userData'),'logs'),redact});
+ const activity=createActivity({version:app.getVersion(),directory:path.join(app.getPath('userData'),'logs'),redact});
  let running=null;
  function reportRunning(value){
   running=value;
@@ -59,7 +70,7 @@ function setupBusiness(win,app){
      ...(incompleteStockBatch&&{step:task.step,error:data.error||data.schedule?.message||'库存规则批次未完成。'})});
     return {ok:true,data};
    }catch(error){
-    activity.record({...task,ok:false,ms:Date.now()-started,code:error.code,error:error.message});
+    activity.record({...task,ok:false,ms:Date.now()-started,code:error.code,stack:error.stack,error:error.message});
     return {ok:false,error:error.message};
    }
   });
@@ -74,8 +85,12 @@ function setupBusiness(win,app){
  async function runReminder(fn){
   const context={tool:'taobao-reminders',action:'taobao-reminders-scheduled'};
   const started=Date.now();
-  try{return await requestContext.run(context,()=>exclusive(fn,context));}
-  catch(error){activity.record({...context,ok:false,ms:Date.now()-started,code:error.code,error:error.message});throw error;}
+  try{
+   const result=await requestContext.run(context,()=>exclusive(fn,context));
+   activity.record({...context,ok:true,ms:Date.now()-started});
+   return result;
+  }
+  catch(error){activity.record({...context,ok:false,ms:Date.now()-started,code:error.code,stack:error.stack,error:error.message});throw error;}
  }
  async function loginWindow(tool,show=true){
   await ensureLoginReady();
@@ -134,13 +149,20 @@ function setupBusiness(win,app){
   const task={...stockScheduleContext};
   const started=Date.now();
   // Reading task progress does not reserve the desktop's global business lock.
-  const tracking = erpStockRules.scheduleStatus()?.percent != null;
+  const before=erpStockRules.scheduleStatus();
+  const tracking=before?.percent!=null;
   void requestContext.run(task,()=>tracking ? erpStockRules.runScheduled() : exclusive(erpStockRules.runScheduled)).then(status=>{
    if(!status)return;
    const ok=status.state!=='review';
-   activity.record({...task,ok,ms:Date.now()-started,error:ok?undefined:status.message});
+   const stock=stockRunEvidence(before,status);
+   const busyResponse=['retry','skipped'].includes(stock?.outcome);
+   let reason=status.message||'';
+   for(const rule of before?.rules||[])if(rule.name)reason=reason.replaceAll(rule.name,'[规则]');
+   activity.record({...task,stock,ok,step:undefined,ms:Date.now()-started,
+    code:busyResponse?'20030013':undefined,error:ok?undefined:reason});
   }).catch(error=>{
-   activity.record({...task,ok:false,ms:Date.now()-started,error:error.message});
+   activity.record({...task,stock:stockRunEvidence(before,erpStockRules.scheduleStatus()),
+    ok:false,ms:Date.now()-started,code:error.code,stack:error.stack,error:error.message});
    progress('erp-stock-rules','定时记录无法保存，上传已停止。');
   });
  },1000);

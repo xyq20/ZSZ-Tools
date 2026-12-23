@@ -547,7 +547,13 @@ def matches_task(row, name, snapshot):
                              (row.get("content") or "").strip()) is not None)
 
 
+class ProgressPending(RuntimeError):
+    """A task row exists but is not ready to report a percentage yet."""
+
+
 def task_percent(row):
+    if row.get("status") in (None, 0) or (row.get("status") == 1 and row.get("progress") is None):
+        raise ProgressPending("库存任务已出现，但进度尚未就绪。")
     if row.get("status") not in (1, 2):
         raise RuntimeError("库存任务已终止、失败或状态异常，请到快麦任务中心核对。")
     value = row.get("progress")
@@ -556,7 +562,7 @@ def task_percent(row):
     return value
 
 
-def new_task(before, current, name):
+def new_task_row(before, current, name):
     old_ids = {row["id"] for row in before["rows"]}
     candidates = [row for row in current["rows"] if row["id"] not in old_ids
                   and before["time"] <= row["opTime"] <= before["time"] + 60000
@@ -565,24 +571,107 @@ def new_task(before, current, name):
         raise RuntimeError("发现多个同名新任务，无法确定本次进度，请到快麦核对。")
     if not candidates:
         return None
-    row = candidates[0]
+    return candidates[0]
+
+
+def task_details(row):
     return {"id": row["id"], "opTime": row["opTime"], "percent": task_percent(row)}
 
 
+def new_task(before, current, name):
+    row = new_task_row(before, current, name)
+    return task_details(row) if row else None
+
+
+def task_error_detail(error):
+    """Report only known failure categories; Chrome exceptions can contain profile paths and request data."""
+    text = str(error)
+    match = re.search(r"任务中心 HTTP [1-5][0-9]{2}|net::ERR_[A-Z_]{2,64}", text)
+    if match:
+        return match.group()
+    for marker, label in (("无法查看库存任务", "任务中心业务请求被拒绝"),
+                          ("Failed to fetch", "网络请求失败"),
+                          ("Timeout", "请求超时"),
+                          ("ProcessSingleton", "Chrome 档案占用"),
+                          ("Target page, context or browser has been closed", "浏览器或页面关闭"),
+                          ("Unexpected token", "接口响应不是有效 JSON")):
+        if marker in text:
+            return label
+    return "浏览器读取异常"
+
+
 def bind_task(page, before, name, session):
-    for attempt in range(12):
+    # The upload has already been accepted. Only read the task list from here on.
+    identity = None
+    failures = 0
+    reads = 0
+    for attempt in range(30):
         if attempt:
             page.wait_for_timeout(2000)
-        current = task_snapshot(page)
+        try:
+            current = task_snapshot(page)
+        except Error as exc:
+            failures += 1
+            if failures >= 3:
+                raise RuntimeError(f"关联新任务时连续 3 次读取任务中心失败（{task_error_detail(exc)}）。") from None
+            continue
+        failures = 0
         if account_fingerprint(current["account"]) != session:
             raise RuntimeError("读取任务时快麦账号已变化。")
-        task = new_task(before, current, name)
-        if task:
-            return dict(task, host=urlsplit(page.url).hostname)
-    raise RuntimeError("未找到本次新建的库存任务，请核对操作人和任务中心记录。")
+        reads += 1
+        row = new_task_row(before, current, name)
+        if not row:
+            continue
+        key = (row["id"], row["opTime"])
+        if identity is not None and identity != key:
+            raise RuntimeError("同名新任务编号或时间变化，请到快麦核对。")
+        identity = key
+        try:
+            return dict(task_details(row), host=urlsplit(page.url).hostname)
+        except ProgressPending:
+            continue
+    if identity is not None:
+        raise RuntimeError(f"库存任务进度仍未就绪（30 次查询，成功读取 {reads} 次），请到快麦核对。")
+    # Explain failed matching without exposing staff names, rules, task IDs or response bodies.
+    old_ids = {item["id"] for item in before["rows"]}
+    fresh = [item for item in current["rows"] if item["id"] not in old_ids and item.get("module") == 0]
+    same = [item for item in fresh if item.get("staffName") in current["staff"]]
+    matching = [item for item in same if matches_task(item, name, current)]
+    raise RuntimeError(f"未找到本次新建的库存任务。30 次查询中成功读取 {reads} 次，"
+                       f"最后一次返回 {len(current['rows'])} 条，新增库存任务 {len(fresh)} 条，"
+                       f"同操作人 {len(same)} 条，其中规则匹配 {len(matching)} 条，提交后 60 秒内匹配 0 条。")
+
+
+def tracked_percent(snapshot, job):
+    task = job["task"]
+    if account_fingerprint(snapshot["account"]) != job["session"]:
+        raise RuntimeError("查询任务进度时快麦账号已变化。")
+    rows = [row for row in snapshot["rows"] if row["id"] == task["id"]]
+    if not rows:
+        raise ProgressPending("未能定位原库存任务，请在任务中心核对。")
+    if (len(rows) != 1 or rows[0]["opTime"] != task["opTime"]
+            or not matches_task(rows[0], job["name"], snapshot)):
+        raise RuntimeError("原任务时间、操作人或规则不符，请在任务中心核对。")
+    return task_percent(rows[0])
 
 
 def watch_task(job, report):
+    # Windows may still be releasing the Chrome profile used for submission.
+    # Reopen only this read-only job. Never retry the upload from this path.
+    for attempt in range(3):
+        try:
+            return watch_once(job, report)
+        except Error as exc:
+            if attempt == 2:
+                reason = "打开任务中心超时" if isinstance(exc, TimeoutError) else "无法连接快麦专用 Chrome 或任务中心"
+                raise RuntimeError(f"{reason}（{task_error_detail(exc)}），已重新连接两次，请检查登录和浏览器占用。") from None
+            for _ in range(10):
+                if Path(job["cancelFile"]).exists():
+                    return {"cancelled": True}
+                time.sleep(0.5)
+
+
+def watch_once(job, report):
     task = job["task"]
     host = task["host"]
     if not ERP_AUTHORITY.fullmatch(host):
@@ -604,21 +693,15 @@ def watch_task(job, report):
             percent = task["percent"]
             while not cancel.exists():
                 try:
-                    snapshot = task_snapshot(page)
-                except Error:
+                    percent = tracked_percent(task_snapshot(page), job)
+                except (Error, ProgressPending) as exc:
                     failures += 1
                     if failures >= 3:
-                        raise RuntimeError("快麦任务中心连续查询失败，请核对任务。") from None
+                        if isinstance(exc, ProgressPending):
+                            raise
+                        raise RuntimeError(f"快麦任务中心连续 3 次查询失败（{task_error_detail(exc)}），请核对任务。") from None
                 else:
-                    if account_fingerprint(snapshot["account"]) != job["session"]:
-                        raise RuntimeError("查询任务进度时快麦账号已变化。")
-                    rows = [row for row in snapshot["rows"]
-                            if row["id"] == task["id"] and row["opTime"] == task["opTime"]
-                            and matches_task(row, job["name"], snapshot)]
-                    if len(rows) != 1:
-                        raise RuntimeError("未能定位原库存任务，请在任务中心核对。")
                     failures = 0
-                    percent = task_percent(rows[0])
                     if percent >= 80 or time.monotonic() >= deadline:
                         return {"percent": percent, "id": task["id"]}
                     report(percent)

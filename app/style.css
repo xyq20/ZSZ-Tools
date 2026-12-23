@@ -185,3 +185,8 @@ dialog{width:min(480px,calc(100vw - 48px));border:1px solid #e5e8ed;border-radiu
 #erp-stock-rules-queue li.is-moving>*{visibility:hidden}
 #erp-stock-rules-order li.rule-ghost{position:fixed;pointer-events:none;border-radius:8px;box-shadow:0 8px 22px #1b45332e,0 0 0 1px #52a986}
 #erp-stock-rules-details:not([hidden]){margin-bottom:12px}
+
+#ops-projects .panel-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+#ops-projects .panel-heading h2{margin:0}
+#ops-projects button{padding:6px 12px;font-size:13px}
+#ops-projects .ops-install-log{padding:10px 0 0;max-height:300px;font-family:inherit;font-size:13px;line-height:1.7}

@@ -80,10 +80,16 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     if (!plan) return null;
     const {state, nextAt, minutes, rules, message, results, round, resultRound} = plan;
     const {mode, index, retry} = plan;
-    return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry, byProgress:plan.byProgress, percent:plan.task?.percent};
+    return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry,
+      byProgress:plan.byProgress, percent:plan.task?.percent, reviewAt:plan.reviewAt,
+      reviewStep:plan.reviewStep, ruleStartedAt:plan.ruleStartedAt};
   }
 
   function save(next) {
+    if (next.state==='review') {
+      next.reviewAt=now();
+      next.reviewStep=next.task?'watch':next.reviewStep||'submit';
+    }
     fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
     const temp = file + '.tmp';
     fs.writeFileSync(temp, JSON.stringify(next), {mode: 0o600, flush:true});
@@ -132,11 +138,11 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       }
       results[index] = {number,status:SKIPPED};
     } else if (result.complete !== true || row.status !== '快麦已受理') {
-      return {...next, state:'review', message:result.error || '上传结果待核实，请到快麦核对。'};
+      return {...next, state:'review',reviewStep:row.status==='快麦已受理'?'bind':'submit', message:result.error || '上传结果待核实，请到快麦核对。'};
     }
     if (stopping) return {...next, state:'cancelled', message:'本条已受理，已停止上传。'};
     if (active.byProgress && !result.retry) {
-      if (!validTask(result.task)) return {...next,state:'review',message:'已受理，未能定位快麦任务，请核对。'};
+      if (!validTask(result.task)) return {...next,state:'review',reviewStep:'bind',message:'已受理，未能定位快麦任务，请核对。'};
       results[index] = {...row,percent:result.task.percent};
       if (result.task.percent < 80) {
         return {...next,task:result.task,state:'pending',nextAt:finishedAt,message:''};
