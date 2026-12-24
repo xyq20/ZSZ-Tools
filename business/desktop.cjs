@@ -171,11 +171,13 @@ function setupBusiness(win,app){
  const taobao=require('./taobao.cjs').createTaobaoTool({app,win,dialog,safeStorage,progress:message=>progress('taobao',message)});
  for(const [action,method] of [['taobao-settings','settings'],['taobao-save-key','saveKey'],['taobao-login','login'],['taobao-choose','choose'],['taobao-prepare','prepare'],['taobao-publish','publish'],['taobao-history','history']])handle('business-'+action,(...args)=>exclusive(()=>taobao[method](...args)));
  const reminders=require('./taobao-reminders.cjs').createTaobaoReminders({
-  app,safeStorage,exclusive:runReminder,blocked:()=>busy||updateLocked,progress:message=>progress('taobao-reminders',message)
+  app,win,dialog,shell:require('electron').shell,safeStorage,exclusive:runReminder,blocked:()=>busy||updateLocked,progress:message=>progress('taobao-reminders',message)
  });
  handle('business-taobao-reminders-status',reminders.status);
  for(const method of ['save','login','preview'])handle('business-taobao-reminders-'+method,(...args)=>exclusive(()=>reminders[method](...args)));
  handle('business-taobao-reminders-run-now',()=>exclusive(reminders.runNow));
+ for(const method of ['choose','plan','preview','offline','resume','apply','reveal'])
+  handle('business-taobao-reminders-traffic-'+method,()=>exclusive(reminders.traffic[method]));
  const stock=require('./taobao-stock.cjs').createTaobaoStockTool({app,win,dialog,shell:require('electron').shell,progress:message=>progress('taobao-stock',message)});
  for(const [action,method] of [['login','login'],['verify-login','verifyLogin'],['choose','choose'],['start','start'],['resume','resume'],['report','openReport']])handle('business-taobao-stock-'+action,(...args)=>exclusive(()=>stock[method](...args)));
  const soutu=require('./taobao-soutu.cjs').createTaobaoSoutuTool({

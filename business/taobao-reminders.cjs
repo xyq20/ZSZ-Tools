@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const {createTrafficPanel} = require('./taobao-traffic.cjs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const {spawn} = require('node:child_process');
@@ -43,14 +44,20 @@ function feishuDefaults({webhook, recipient}) {
   return {webhook: settings.webhook, recipient: settings.recipient};
 }
 
-function runPython(python, script, flags, env, settings) {
+function runPython(python, script, flags, env, settings, onProgress) {
   return new Promise((resolve, reject) => {
     const child = spawn(python, ['-B', '-X', 'utf8', '-u', script, ...flags], {
-      env: {...process.env, ...env}, windowsHide: true, timeout: 900_000,
+      env: {...process.env, ...env}, windowsHide: true, timeout: onProgress ? 3600_000 : 900_000,
       stdio: [settings ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     let stdout = '', stderr = '';
-    child.stdout.setEncoding('utf8').on('data', text => {stdout = (stdout + text).slice(-40_000);});
+    child.stdout.setEncoding('utf8').on('data', text => {
+      stdout = (stdout + text).slice(-40_000);
+      if (onProgress) {
+        const line = stdout.trimEnd().split(/\r?\n/).at(-1);
+        if (line && !line.startsWith('{')) onProgress(line);
+      }
+    });
     child.stderr.setEncoding('utf8').on('data', text => {stderr = (stderr + text).slice(-4000);});
     if (settings) {
       child.stdin.on('error', () => {});
@@ -70,34 +77,14 @@ async function writePrivateFile(file, contents) {
   await fsp.rename(temp, file);
 }
 
-function macUpgradeDefaults(app, safeStorage, directory) {
-  const localFile = path.join(directory, 'defaults.bin');
-  if (fs.existsSync(localFile)) {
-    return feishuDefaults(JSON.parse(safeStorage.decryptString(fs.readFileSync(localFile))));
-  }
-  const argument = process.argv.find(value => /^--toolkit-update-token=[a-f0-9]{32}$/.test(value));
-  if (!argument) return INITIAL;
-  const token = argument.split('=')[1];
-  const pendingFile = path.join(app.getPath('userData'), 'updates', 'pending.json');
-  if (!fs.existsSync(pendingFile)) return INITIAL;
-  const pending = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
-  if (pending.token !== token || pending.version !== app.getVersion()) return INITIAL;
-  const appDirectory = path.resolve(app.getPath('exe'), '../../..');
-  const previous = path.join(path.dirname(appDirectory), (pending.schema === 2 ? '.toolkit-update-' : '.toolkit-backup-') + token + '.app', 'Contents', 'Resources', DEFAULTS_FILE);
-  if (!fs.existsSync(previous)) return INITIAL;
-  const defaults = feishuDefaults(JSON.parse(fs.readFileSync(previous, 'utf8')));
-  fs.mkdirSync(directory, {recursive: true, mode: 0o700});
-  fs.writeFileSync(localFile + '.tmp', safeStorage.encryptString(JSON.stringify(defaults)), {mode: 0o600});
-  fs.renameSync(localFile + '.tmp', localFile);
-  return defaults;
-}
-
-function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, runner = runPython,
+function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, win, dialog, shell,
+  platform = process.platform, runner = runPython,
   browserFinder = browserPath, now = () => new Date(), resourcesPath = process.resourcesPath}) {
   const directory = path.join(app.getPath('userData'), 'taobao-reminders');
   const configFile = path.join(directory, 'settings.bin');
   const legacyRoot = path.join(app.getPath('home'), 'Library', 'Application Support', 'TaobaoProductReminders');
-  const nativeAgent = process.platform === 'darwin' &&
+  const mac = platform === 'darwin';
+  const nativeAgent = mac &&
     fs.existsSync(path.join(app.getPath('home'), 'Library', 'LaunchAgents', 'com.linchaoyang.taobao-product-reminders.plist')) &&
     fs.existsSync(path.join(legacyRoot, 'state', 'reminders.sqlite3'));
   const stateDir = nativeAgent ? path.join(legacyRoot, 'state') : directory;
@@ -126,8 +113,6 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
       try {
         if (fs.existsSync(file)) {
           defaults = feishuDefaults(JSON.parse(fs.readFileSync(file, 'utf8')));
-        } else if (process.platform === 'darwin') {
-          defaults = macUpgradeDefaults(app, safeStorage, directory);
         }
         config = {...INITIAL, ...defaults};
       } catch {
@@ -135,7 +120,7 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
       }
     }
     try {
-      if (fs.existsSync(configFile)) {
+      if (!mac && fs.existsSync(configFile)) {
         if (!safeStorage.isEncryptionAvailable()) throw Error('无法使用系统加密');
         config = parseSettings(JSON.parse(safeStorage.decryptString(fs.readFileSync(configFile))), INITIAL, defaults);
         configError = '';
@@ -144,13 +129,8 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
       configError = '本机提醒配置无法读取，请重新保存配置';
     }
   }
-  // Existing app-managed schedules need their settings on startup. Encrypted
-  // defaults alone cannot enable a schedule. Preserve upgrade-only migration
-  // while the old bundle is still available.
-  const needsMigration = process.platform === 'darwin' && app.isPackaged &&
-    process.argv.some(arg=>/^--toolkit-update-token=[a-f0-9]{32}$/.test(arg)) &&
-    !fs.existsSync(path.join(directory,'defaults.bin'));
-  if (process.platform !== 'darwin' || (!nativeAgent && fs.existsSync(configFile)) || needsMigration) loadSettings();
+  // macOS 上不访问钥匙串。已有独立巡检沿用原状态，其余 Mac 的飞书设置仅在内存中使用。
+  if (!mac) loadSettings();
 
   function peekStatus() {
     let at = config.at;
@@ -163,7 +143,8 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
     return {
       configDeferred: !loaded, enabled: !nativeAgent && config.enabled, at,
       hasWebhook: nativeAgent ? fs.existsSync(nativeWebhookFile) || Boolean(defaults.webhook) : Boolean(config.webhook),
-      recipient, hasLogin: fs.existsSync(authFile), nativeAgent,
+      recipient, hasLogin: fs.existsSync(authFile), nativeAgent, sessionOnly:mac && !nativeAgent,
+      traffic:traffic.status(),
       message: configError || lastResult,
     };
   }
@@ -171,12 +152,15 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
   function status() { loadSettings(); return peekStatus(); }
 
   async function execute(script, flags = [], settings) {
-    const executable = browserFinder();
-    if (!executable) throw Error('请先安装 Google Chrome 或 Microsoft Edge');
+    const offline = flags.includes('--plan') || flags.includes('--offline');
+    const executable = offline ? '' : browserFinder();
+    if (!offline && !executable) throw Error('请先安装 Google Chrome 或 Microsoft Edge');
     return runner(python, path.join(scripts, script), flags, {
       TAOBAO_REMINDER_STATE_DIR: stateDir, TAOBAO_REMINDER_CHROME: executable,
-    }, settings);
+    }, settings, script === 'fill_traffic.py' ? progress : undefined);
   }
+
+  const traffic = createTrafficPanel({execute, stateDir, win, dialog, shell, platform});
 
   async function tick() {
     if (stopped || active || blocked() || nativeAgent || !config.enabled || configError) return;
@@ -198,11 +182,11 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
     }
   }
 
-  const timer = setInterval(() => { void tick(); }, 15_000);
-  timer.unref();
-  const initialTick = setImmediate(() => { void tick(); });
+  const timer = nativeAgent ? null : setInterval(() => { void tick(); }, 15_000);
+  timer?.unref();
+  const initialTick = nativeAgent ? null : setImmediate(() => { void tick(); });
   return {
-    peekStatus, status,
+    peekStatus, status, traffic,
     async save(value) {
       loadSettings();
       const next = parseSettings(value, config, defaults);
@@ -214,9 +198,11 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
       }
       if (next.enabled && !fs.existsSync(authFile)) throw Error('请先扫码登录千牛');
       if (next.enabled && !next.recipient) throw Error('请先配置小谭的飞书用户 ID');
-      if (!safeStorage.isEncryptionAvailable()) throw Error('无法使用本机系统加密，请检查系统凭证设置');
-      await fsp.mkdir(directory, {recursive: true, mode: 0o700});
-      await writePrivateFile(configFile, safeStorage.encryptString(JSON.stringify(next)));
+      if (!mac) {
+        if (!safeStorage.isEncryptionAvailable()) throw Error('无法使用本机系统加密，请检查系统凭证设置');
+        await fsp.mkdir(directory, {recursive: true, mode: 0o700});
+        await writePrivateFile(configFile, safeStorage.encryptString(JSON.stringify(next)));
+      }
       config = next;
       configError = '';
       lastResult = '';

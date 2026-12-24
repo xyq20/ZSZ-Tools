@@ -51,7 +51,11 @@
       "source": "../../../Documents/ChatGPT/淘宝7天提醒（谭）",
       "files": {
         "qianniu.py": "business/taobao-reminders-python/qianniu.py",
-        "remind.py": "business/taobao-reminders-python/remind.py"
+        "remind.py": "business/taobao-reminders-python/remind.py",
+        "fill_traffic.py": "business/taobao-reminders-python/fill_traffic.py",
+        "traffic_book.py": "business/taobao-reminders-python/traffic_book.py",
+        "traffic_state.py": "business/taobao-reminders-python/traffic_state.py",
+        "sycm.py": "business/taobao-reminders-python/sycm.py"
       }
     },
     "taobao-stock": {

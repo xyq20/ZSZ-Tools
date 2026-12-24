@@ -81,7 +81,24 @@ dialog{width:min(480px,calc(100vw - 48px));border:1px solid #e5e8ed;border-radiu
 
 #update-download-progress{margin:22px 0 18px}.update-progress-heading{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;color:#526575;font-size:13px}.update-progress-heading strong{font-variant-numeric:tabular-nums;color:#23845f}:is(#update-progress-bar,#taobao-soutu-batch-bar,#return-rate-bar,#erp-stock-rules-batch-bar){display:block;width:100%;height:10px;border:0;border-radius:999px;overflow:hidden;appearance:none;background:#e6eee9}:is(#update-progress-bar,#taobao-soutu-batch-bar,#return-rate-bar,#erp-stock-rules-batch-bar)::-webkit-progress-bar{background:#e6eee9;border-radius:999px}:is(#update-progress-bar,#taobao-soutu-batch-bar,#return-rate-bar,#erp-stock-rules-batch-bar)::-webkit-progress-value{background:var(--toolkit-green);border-radius:999px;transition:width .18s ease}#update-transfer-detail{margin-top:9px;font-size:12px;color:#7b8794;font-variant-numeric:tabular-nums}#update-notes-details{margin-top:18px;border-top:1px solid #e6e9ed;padding-top:14px}#update-notes-details summary{cursor:pointer;font-size:13px;color:#637286}#update-notes-details summary:focus-visible{outline:2px solid #96c8b0;outline-offset:4px}#update-notes{font-size:12px;margin:12px 0 0;padding:14px;max-height:180px}#cancel-update{background:#edf0f3;color:#637286}#update-dialog{max-height:calc(100vh - 48px);overflow:auto}@media(prefers-reduced-motion:reduce){:is(#update-progress-bar,#taobao-soutu-batch-bar,#return-rate-bar,#erp-stock-rules-batch-bar)::-webkit-progress-value{transition:none}}
 
-#taobao-reminders-result { white-space: pre-wrap; overflow-wrap: anywhere; }
+#taobao-reminders h2{font-size:17px;margin:0;font-weight:600}
+#taobao-reminders p{margin:7px 0;color:#576579;font-size:13px}
+#taobao-reminders .toolbar{margin:14px 0}
+#taobao-reminders .notice{padding:8px 12px}
+#taobao-reminders .form{margin:15px 0}
+#taobao-reminders .form label[hidden]{display:none}
+#taobao-reminders .form label:has(input[type="checkbox"]){flex:0 0 auto;padding-bottom:12px}
+#taobao-reminders input[type="checkbox"]{display:inline;width:auto;margin:0;vertical-align:middle}
+#taobao-reminders .traffic-panel{background:#fff;border:1px solid #e1e6ec;border-radius:12px;padding:20px 22px;margin:17px 0 24px}
+.traffic-heading,.traffic-file{display:flex;align-items:center;gap:12px}
+.traffic-heading span{font-size:12px;color:#236d52;background:#e6f4ed;border-radius:5px;padding:3px 8px}
+.traffic-file{margin-top:13px;background:#f5f7fa;padding:8px 10px 8px 14px;border-radius:8px;justify-content:space-between}
+.traffic-file span{overflow-wrap:anywhere;font-size:13px}
+.traffic-file button,.traffic-panel details button{padding:8px 13px;font-size:13px;flex-shrink:0}
+.traffic-panel button:not(:disabled):not(#taobao-reminders-traffic-preview):not(#taobao-reminders-traffic-apply){background:#eaf0f5;color:#3e576c}
+.traffic-panel summary{font-size:13px;color:#416581;cursor:pointer;width:fit-content}
+#taobao-reminders .traffic-help{font-size:12px}
+#taobao-reminders pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eff4f6;border-radius:7px;color:#344b60;padding:12px 14px;max-height:220px;overflow:auto;font-size:12px;line-height:1.7}
 
 #taobao-soutu-folder,#taobao-soutu-progress,#taobao-soutu-publish-hint{overflow-wrap:anywhere;color:#576579}
 #taobao-soutu-progress:empty{display:none}

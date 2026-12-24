@@ -74,9 +74,9 @@
             <strong class="project-title">库存规则批量上传</strong>
             <span class="project-description">核对快麦库存规则并逐条提交</span><span class="project-arrow" aria-hidden="true">›</span>
           </button></li>
-          <li><button type="button" class="project-link" data-view="taobao-reminders" data-keywords="千牛 商品 创建 7天 15天 次日 飞书 机器人 定时 巡检">
+          <li><button type="button" class="project-link" data-view="taobao-reminders" data-keywords="千牛 商品 创建 7天 15天 次日 飞书 机器人 定时 巡检 新品数据 补表 手淘 生意参谋 30天">
             <strong class="project-title">淘宝商品提醒</strong>
-            <span class="project-description">商品满 7 天、15 天的次日发飞书提醒</span><span class="project-arrow" aria-hidden="true">›</span>
+            <span class="project-description">7 天和 15 天提醒 · 新品数据补表</span><span class="project-arrow" aria-hidden="true">›</span>
           </button></li>
         </ul>
       </section>
@@ -133,6 +133,31 @@
 </section>
 <section id="taobao-reminders" hidden>
   <h1>淘宝商品提醒（谭）</h1>
+  <div class="traffic-panel">
+    <div class="traffic-heading">
+      <h2>新品数据补表</h2><span>手动运行</span>
+    </div>
+    <p>7 天表查近 7 天，15 天表查近 30 天，均截至昨天。仅补 2026 年 12 月 24 日起到期的空格。</p>
+    <div class="traffic-file">
+      <span id="taobao-reminders-traffic-file"></span>
+      <button id="taobao-reminders-traffic-choose" data-job>选择表格</button>
+    </div>
+    <div class="toolbar">
+      <button id="taobao-reminders-traffic-plan" data-job>检查到期款</button>
+      <button id="taobao-reminders-traffic-preview" data-job>采集预览</button>
+      <button id="taobao-reminders-traffic-reveal" data-job disabled>查看预览文件</button>
+      <button id="taobao-reminders-traffic-apply" data-job disabled>备份并写回</button>
+    </div>
+    <p class="traffic-help">复用千牛登录。先核对预览，再关闭原表并写回。补表不会发飞书。</p>
+    <pre id="taobao-reminders-traffic-result" role="status" aria-live="polite" hidden></pre>
+    <details>
+      <summary>中断后继续</summary>
+      <p>可先预览今天已采集的数据。若平台限制访问，请等恢复正常后再继续。</p>
+      <button id="taobao-reminders-traffic-offline" data-job>预览今日缓存</button>
+      <button id="taobao-reminders-traffic-resume" data-job>恢复采集</button>
+    </details>
+  </div>
+  <h2>飞书提醒</h2>
   <p>NEIGBORL 钊叔制 · 千牛商品创建满 7 天、满 15 天后的次日，各提醒一次。</p>
   <p class="notice">「立即运行」会打开浏览器巡检。每次巡检完成后，飞书机器人都会发结果并 @小谭。</p>
   <div class="toolbar">
@@ -145,7 +170,7 @@
       <label>北京时间<input id="taobao-reminders-at" type="time" value="09:05" required data-job></label>
       <label>飞书机器人 Webhook<input id="taobao-reminders-webhook" type="password" autocomplete="off" maxlength="180" placeholder="仅加密保存在本机" data-job></label>
       <label>小谭飞书用户 ID<input id="taobao-reminders-recipient" type="text" maxlength="100" placeholder="Open ID（ou_ 开头）或 User ID" autocomplete="off" data-job></label>
-      <label><span><input id="taobao-reminders-enabled" type="checkbox" data-job> 启用本机定时</span></label>
+      <label><span><input id="taobao-reminders-enabled" type="checkbox" data-job> 启用定时提醒</span></label>
       <button type="submit" data-job>保存设置</button>
     </div>
   </form>

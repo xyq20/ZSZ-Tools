@@ -52,9 +52,11 @@
 
 ## 淘宝商品提醒（谭）
 
-来源登记为 `taobao-reminders`。通过 `npm run tools:sync -- taobao-reminders --apply` 同步千牛网页接口和飞书发送业务核心，打包复用生意参谋的 Playwright/Python 运行环境。独立项目的 macOS 后台入口由原项目维护。
+来源登记为 `taobao-reminders`。通过 `npm run tools:sync -- taobao-reminders --apply` 同步千牛网页接口、飞书发送和新品补表业务核心，打包复用生意参谋的 Playwright/Python 运行环境。独立项目的 macOS 后台入口由原项目维护。
 
-工具箱定时在应用进程内按北京时间运行，首次启用前需扫码、保存 Webhook、小谭的飞书用户 ID 和巡检时间。「立即运行」打开可见浏览器巡检，每次发结果并 @小谭，包括查无到期商品的情况。预览只展示消息。设置、网页登录和去重记录位于本机的 `team-toolkit/taobao-reminders`。装有原独立巡检的 Mac 手动运行时沿用其登录、Webhook 和去重记录，页面保存的飞书用户 ID 与时间也供独立后台进程读取。
+新品数据补表在同一面板内手动运行，独立于飞书提醒。默认读取共享文件 → 谭 → 淘宝新品数据.xlsx，也可选择本机文件。检查到期款不访问平台，采集预览复用千牛登录并读取生意参谋旧版流量来源。确认后只从当日缓存写入预览过的空白指标。2026 年 12 月 24 日之前应填的记录保留原样。使用内置 Python 标准库、openpyxl 和 Playwright，不需要额外安装依赖。运行 `node scripts/smoke-traffic.cjs` 可用合成表离线验证桌面入口。
+
+飞书提醒的定时在应用进程内按北京时间运行，首次启用前需扫码、保存 Webhook、小谭的飞书用户 ID 和巡检时间。「立即运行」打开可见浏览器巡检，每次发结果并 @小谭，包括查无到期商品的情况。预览只展示消息。设置、网页登录和去重记录位于本机的 `team-toolkit/taobao-reminders`。装有原独立巡检的 Mac 手动运行时沿用其登录、Webhook 和去重记录，页面保存的飞书用户 ID 与时间也供独立后台进程读取。没有独立巡检的 Mac 上，手填的飞书配置仅在当前进程内使用，不访问系统钥匙串。Windows 延续原有加密存储方式。
 
 内部打包时设置 `TOOLKIT_INTERNAL_TAOBAO_STATE_DIR` 为含 `webhook` 和 `recipient-id` 的本机配置目录。两项作为应用资源内置，扫码登录后即可手动运行。已有本机配置优先。普通打包不设置该变量，安装包不会内置这两项。
 

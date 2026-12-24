@@ -10,33 +10,35 @@ const {beijingClock, parseSettings, createTaobaoReminders, DEFAULTS_FILE} = requ
 const webhook = 'https://open.feishu.cn/open-apis/bot/v2/hook/00000000-0000-0000-0000-000000000000';
 const settings = {at: '09:05', enabled: true, webhook, recipient: 'ou_fixture'};
 
-test('a Mac update preserves older internal reminder defaults in local encrypted storage',
-  {skip: process.platform !== 'darwin'}, async t => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'toolkit-defaults-'));
-    t.after(() => fs.rm(root, {recursive: true, force: true}));
-    const token = 'b'.repeat(32);
-    const old = path.join(root, '.toolkit-backup-' + token + '.app', 'Contents/Resources');
-    await fs.mkdir(old, {recursive: true});
-    await fs.writeFile(path.join(old, DEFAULTS_FILE), JSON.stringify({webhook, recipient: settings.recipient}));
-    await fs.mkdir(path.join(root, 'updates'));
-    const version = '0.4.34';
-    await fs.writeFile(path.join(root, 'updates/pending.json'), JSON.stringify({token, version}));
-    const app = {isPackaged: true, getVersion: () => version,
-      getPath: key => key === 'exe' ? path.join(root, 'Toolkit.app/Contents/MacOS/Toolkit') : root};
-    const safeStorage = {encryptString: s => Buffer.from(Buffer.from(s).toString('base64')),
-      decryptString: b => Buffer.from(b.toString(), 'base64').toString()};
-    const start = () => createTaobaoReminders({app, safeStorage, resourcesPath: path.join(root, 'new-resources'),
-      blocked: () => true, progress: () => {}});
-    process.argv.push('--toolkit-update-token=' + token);
-    try {
-      const tool = start();
-      try { assert.equal(tool.status().hasWebhook, true); } finally { tool.stop(); }
-    } finally { process.argv.pop(); }
-    await fs.unlink(path.join(old, DEFAULTS_FILE));
-    const restarted = start();
-    try { assert.equal(restarted.status().recipient, settings.recipient); } finally { restarted.stop(); }
-    assert(!(await fs.readFile(path.join(root, 'taobao-reminders/defaults.bin'))).includes(webhook));
+test('Mac update, cold start, settings and reopen do not use the Keychain', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'toolkit-mac-reminders-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  const folder = path.join(root, 'taobao-reminders');
+  await fs.mkdir(folder);
+  for (const file of ['defaults.bin','settings.bin']) await fs.writeFile(path.join(folder, file), 'existing');
+  let reads = 0;
+  const start = () => createTaobaoReminders({
+    platform:'darwin', app:{isPackaged:true,getPath:()=>root},resourcesPath:root,
+    safeStorage:new Proxy({},{get(){reads++;throw Error('Keychain access');}}),
+    blocked:()=>true,progress:()=>{},
   });
+  const token = '--toolkit-update-token='+'a'.repeat(32);
+  process.argv.push(token);
+  try {
+    const tool = start();
+    try {
+      assert.equal(tool.status().sessionOnly, true);
+      assert.equal((await tool.save({...settings,enabled:false})).hasWebhook, true);
+    } finally {tool.stop();}
+  } finally {process.argv.pop();}
+  const second = start();
+  try {
+    assert.equal(second.status().hasWebhook, false);
+    assert.equal(second.status().enabled, false);
+  } finally {second.stop();}
+  assert.equal(reads,0);
+  for (const file of ['defaults.bin','settings.bin']) assert.equal(await fs.readFile(path.join(folder,file),'utf8'),'existing');
+});
 
 test('the reminder entry point finds qianniu under isolated Python', async t => {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'taobao-reminders-import-'));
@@ -69,7 +71,7 @@ test('toolbox schedule is opt-in, shares no secret with renderer, and preview ca
     encryptString: value => Buffer.from(Buffer.from(value).toString('base64')),
     decryptString: value => Buffer.from(value.toString(), 'base64').toString()};
   const tool = createTaobaoReminders({
-    app, safeStorage, progress: () => {}, blocked: () => false, exclusive: fn => fn(),
+    platform:'win32', app, safeStorage, progress: () => {}, blocked: () => false, exclusive: fn => fn(),
     browserFinder: () => 'chrome', now: () => new Date('2026-11-18T02:00Z'),
     runner: async (...call) => { args.push(call); return '巡检完成'; },
   });
@@ -113,7 +115,7 @@ test('internal defaults work without saved settings and allow local overrides', 
 
   const sent = [];
   const options = {
-    app: {isPackaged: true, getPath: () => root}, resourcesPath: root,
+    platform:'win32', app: {isPackaged: true, getPath: () => root}, resourcesPath: root,
     safeStorage: {isEncryptionAvailable: () => true, encryptString: Buffer.from,
       decryptString: value => value.toString()},
     progress: () => {}, exclusive: fn => fn(), blocked: () => false,
@@ -193,7 +195,62 @@ test('Mac startup and passive diagnostics leave encrypted reminder defaults unto
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(tool.peekStatus().configDeferred,true);
     assert.equal(reads,0);
-    assert.equal(tool.status().hasWebhook,true);
-    assert.equal(reads,1);
+    assert.equal(tool.status().hasWebhook,false);
+    assert.equal(reads,0);
   } finally {tool.stop();}
+});
+
+test('traffic actions are manual, select a workbook, only apply a confirmed offline preview', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'toolkit-traffic-'));
+  const calls = [];
+  let response = 0;
+  const selected = path.join(root,'新品 表.xlsx');
+  const summary = {token:'e'.repeat(64), preview:'淘宝新品数据-预览-20261224-100001-100000.xlsx',rows:2,total:24,missing:0};
+  const panel = createTaobaoReminders({
+    platform:'win32',app:{isPackaged:false,getPath:()=>root},blocked:()=>false,progress:()=>{},
+    dialog:{showOpenDialog:async()=>({filePaths:[selected]}), showMessageBox:async()=>({response})},
+    browserFinder:()=> 'chrome',
+    runner: async (python,script,flags,env,settings)=>{
+      assert.equal(path.basename(script),'fill_traffic.py');
+      assert.equal(settings,undefined);
+      assert.equal(env.TAOBAO_REMINDER_STATE_DIR,path.join(root,'taobao-reminders'));
+      calls.push(flags);
+      return '本次结果\n'+JSON.stringify(flags.includes('--plan')||flags.includes('--apply')?{}:summary);
+    }
+  });
+  t.after(async()=>{panel.stop();await fs.rm(root,{recursive:true,force:true});});
+  await new Promise(resolve=>setImmediate(resolve));
+  const flow=panel.traffic;
+  assert.equal(flow.status().file,String.raw`\\GONGXIANG\共享文件\谭\淘宝新品数据.xlsx`);
+  assert.equal(calls.length,0);
+  assert.equal((await flow.choose()).file,selected);
+  await assert.rejects(flow.apply(),/预览/);
+  assert.equal((await flow.plan()).ready,false);
+  assert.equal((await flow.preview()).ready,true);
+  assert.equal(await flow.apply(),null);
+  assert.equal(await flow.resume(),null);
+  assert.equal(calls.length,2);
+  response=1;
+  assert.equal((await flow.apply()).ready,false);
+  const prefix=['--toolbox','--book',selected];
+  assert.deepEqual(calls,[[...prefix,'--plan'],prefix,[...prefix,'--offline','--apply','--expected',summary.token]]);
+  await assert.rejects(flow.apply(),/预览/);
+  await flow.resume();
+  assert.deepEqual(calls[3],[...prefix,'--resume']);
+  await flow.choose();
+  await assert.rejects(flow.apply(),/预览/);
+});
+
+test('traffic entry point runs with the isolated Python bundled for colleagues',async t=>{
+  const state = await fs.mkdtemp(path.join(os.tmpdir(),'toolkit-traffic-runtime-'));
+  t.after(()=>fs.rm(state,{recursive:true,force:true}));
+  const {python}=runtimePaths({isPackaged:false});
+  const script=path.join(__dirname,'../business/taobao-reminders-python/fill_traffic.py');
+  const call=spawnSync(python,['-I','-B','-X','utf8',script,'--help'],{
+    cwd:state,env:{...process.env,TAOBAO_REMINDER_STATE_DIR:state},encoding:'utf8',timeout:20000,
+  });
+  assert.ifError(call.error);
+  assert.equal(call.status,0,call.stderr);
+  assert.match(call.stdout,/--plan/);
+  assert.match(call.stdout,/--offline/);
 });

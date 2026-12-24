@@ -1,6 +1,6 @@
 {
   "name": "team-toolkit",
-  "version": "0.4.100",
+  "version": "0.4.101",
   "private": true,
   "main": "bootstrap.cjs",
   "scripts": {
@@ -120,7 +120,11 @@
         "to": "taobao-reminders-python",
         "filter": [
           "qianniu.py",
-          "remind.py"
+          "remind.py",
+          "fill_traffic.py",
+          "traffic_book.py",
+          "traffic_state.py",
+          "sycm.py"
         ]
       },
       {

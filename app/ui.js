@@ -161,7 +161,7 @@ installButton.addEventListener('click',async()=>{installButton.disabled=true;try
 
 let hasSycmBook=false,hasSycmResult=false;
 let hasTaobaoFolder=false,taobaoReady=false;
-let independentReminder=false;
+let independentReminder=false,trafficReady=false;
 let soutuDirectory=false;
 let soutuReview;
 let soutuStyles=[];
@@ -195,6 +195,7 @@ function refreshActions(){
  refreshErpRulesActions(locked);
  for(const [id,ready] of [
   ['return-rate-reveal',hasReturnRateResult],
+  ['taobao-reminders-traffic-reveal',trafficReady],['taobao-reminders-traffic-apply',trafficReady],
   ['taobao-reminders-enabled',!independentReminder],['sycm-start',hasSycmBook],['sycm-results',true],
   ['taobao-prepare',hasTaobaoFolder],['taobao-publish',taobaoReady],
   ['price-query',hasBook],['price-save',hasFillablePrices],['price-export',hasPrices],
@@ -223,6 +224,12 @@ window.desktop?.onProgress(({ tool, message, batch }) => {
   if(tool==='erp-stock-rules'&&batch?.schedule){renderErpSchedule(batch.schedule);return;}
   if(tool==='erp-stock-rules'&&batch?.ruleBatch)renderErpRuleProgress(batch.ruleBatch);
   diagnostics?.setProgress(tool,message);
+  if(tool==='taobao-reminders' && currentTask?.action?.startsWith('taobao-reminders-traffic-')){
+   const box=reminderField('traffic-result');
+   box.hidden=false;
+   box.textContent=message;
+   return;
+  }
   if (tool === 'return-rate' && batch) renderReturnRateProgress(batch);
   if (tool === 'taobao-soutu' && batch) renderSoutuBatch(batch, message);
   else if (tool !== 'taobao-soutu' || soutuField('batch').hidden) statusFor(tool).textContent = message;
@@ -1115,19 +1122,45 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
 }
 
 const reminderField = id => document.getElementById('taobao-reminders-' + id);
+function renderTraffic(data) {
+ trafficReady=data.ready;
+ reminderField('traffic-file').textContent=data.file;
+ if(data.message){
+  const result=reminderField('traffic-result');
+  result.textContent=data.message;
+  result.hidden=false;
+  result.scrollTop=result.scrollHeight;
+ }
+}
+for(const action of ['choose','plan','preview','offline','resume','apply','reveal']){
+ reminderField('traffic-'+action).addEventListener('click',()=>run('taobao-reminders',async()=>{
+  try{
+   const result=await call('taobao-reminders-traffic-'+action);
+   if(result)renderTraffic(result);
+  }catch(error){
+   trafficReady=false;
+   const output=reminderField('traffic-result');
+   output.hidden=false;
+   output.textContent=error.message;
+   if(error.message.includes('暂停'))output.closest('.traffic-panel').querySelector('details').open=true;
+  }
+ }));
+}
 function renderReminders(state) {
+ if(state.traffic)renderTraffic(state.traffic);
  independentReminder = state.nativeAgent;
  reminderField('at').value = state.at;
  reminderField('enabled').checked = state.enabled;
  reminderField('enabled').disabled = busy || Boolean(currentTask) || independentReminder;
  reminderField('recipient').value = state.recipient;
- reminderField('webhook').placeholder = state.hasWebhook ? '已配置，留空沿用' : '仅加密保存在本机';
+ reminderField('webhook').placeholder = state.hasWebhook ? '已配置，留空沿用' : state.sessionOnly ? '仅本次打开有效' : '仅加密保存在本机';
  for (const field of ['webhook','enabled']) reminderField(field).closest('label').hidden = state.nativeAgent;
  reminderField('settings').textContent = [
   state.hasLogin ? '已保存千牛登录' : '待扫码登录',
   state.hasWebhook ? '已配置飞书机器人' : '未配置飞书机器人',
   state.recipient ? '已配置 @小谭' : '待配置小谭的飞书用户 ID',
-  state.nativeAgent ? `独立巡检时间 ${state.at}` : state.enabled ? `工具箱每天 ${state.at} 巡检` : '工具箱定时未启用',
+  state.enabled ? `工具箱每天 ${state.at} 巡检` : '工具箱定时未启用',
+  state.sessionOnly ? '提醒设置仅本次打开有效' : '',
  ].filter(Boolean).join(' · ');
  statusFor('taobao-reminders').textContent = state.message || '';
  refreshActions();
@@ -1146,7 +1179,7 @@ reminderField('form').addEventListener('submit', event => {
   });
   reminderField('webhook').value = '';
   renderReminders(state);
-  statusFor('taobao-reminders').textContent = '已保存提醒设置。';
+  statusFor('taobao-reminders').textContent = state.sessionOnly ? '提醒设置仅本次打开有效。' : '已保存提醒设置。';
  });
 });
 reminderField('login').addEventListener('click', () => run('taobao-reminders', async () => {

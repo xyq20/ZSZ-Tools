@@ -182,7 +182,7 @@
     },
     "taobao-reminders": {
       "source": "../../../Documents/ChatGPT/淘宝7天提醒（谭）",
-      "commit": "40cf5e9eb5f3ce35e2674a43b6658734dc490258",
+      "commit": "b3b6a759314f2691a0f8068a60504aa7d94c415b",
       "dirty": false,
       "files": {
         "qianniu.py": {
@@ -192,6 +192,22 @@
         "remind.py": {
           "target": "business/taobao-reminders-python/remind.py",
           "sha256": "e8a133baaa5392e8e4def10de77f82a7ead635ce1ea1a628d211e7f892643bc4"
+        },
+        "fill_traffic.py": {
+          "target": "business/taobao-reminders-python/fill_traffic.py",
+          "sha256": "3941a1c0351c1e213649cea91799ddca14273e4739542430474abc26c6849346"
+        },
+        "traffic_book.py": {
+          "target": "business/taobao-reminders-python/traffic_book.py",
+          "sha256": "cc4afd091f7bc3fce1aaa7f329644ec8412031464c1a0e59f3588b8eedfec154"
+        },
+        "traffic_state.py": {
+          "target": "business/taobao-reminders-python/traffic_state.py",
+          "sha256": "07b0299b4626a65e3339de08345be8422a82f196097549debd4070f5add0ed9b"
+        },
+        "sycm.py": {
+          "target": "business/taobao-reminders-python/sycm.py",
+          "sha256": "dccd3b35d48e6c693845ed51eafc90e7cc78a86663e7b9f2268b4044f8e6a17c"
         }
       }
     },
