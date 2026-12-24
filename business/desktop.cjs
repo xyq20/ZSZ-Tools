@@ -137,7 +137,7 @@ function setupBusiness(win,app){
   notifySchedule:schedule=>progress('erp-stock-rules',schedule.message||'',{schedule})
  });
  for(const [action,method] of [['list','list'],['preview','preview'],['upload','upload'],['reveal','reveal'],
-  ['schedule-save','saveSchedule'],['schedule-interval','updateScheduleInterval']])
+  ['schedule-save','saveSchedule'],['schedule-resume','resumeSchedule'],['schedule-interval','updateScheduleInterval']])
   handle('business-erp-stock-rules-'+action,(...args)=>exclusive(()=>erpStockRules[method](...args)));
  handle('business-erp-stock-rules-schedule-cancel',erpStockRules.cancelSchedule);
  handle('business-erp-stock-rules-retry-cancel',erpStockRules.cancelRetry);
@@ -153,7 +153,7 @@ function setupBusiness(win,app){
   const tracking=before?.percent!=null;
   void requestContext.run(task,()=>tracking ? erpStockRules.runScheduled() : exclusive(erpStockRules.runScheduled)).then(status=>{
    if(!status)return;
-   const ok=status.state!=='review';
+   const ok=status.state!=='review' && !status.readRetry;
    const stock=stockRunEvidence(before,status);
    const busyResponse=['retry','skipped'].includes(stock?.outcome);
    let reason=status.message||'';

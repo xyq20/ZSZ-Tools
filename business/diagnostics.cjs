@@ -176,11 +176,11 @@ const processStartedAt = new Date(Date.now() - process.uptime()*1000).toISOStrin
 function stockTrace(value) {
   if (!isObject(value)) return null;
   const trace = {};
-  for (const key of ['number','position','total','round','retry','minutes','percent']) {
+  for (const key of ['number','position','total','round','retry','readRetry','minutes','percent']) {
     if (Number.isFinite(value[key]) && value[key]>=0) trace[key]=value[key];
   }
   if (['submit','watch','bind'].includes(value.phase)) trace.phase=value.phase;
-  if (['retry','accepted','watching','advanced','skipped','review','cancelled'].includes(value.outcome)) trace.outcome=value.outcome;
+  if (['retry','recheck','accepted','watching','advanced','skipped','review','cancelled'].includes(value.outcome)) trace.outcome=value.outcome;
   if (typeof value.byProgress==='boolean') trace.byProgress=value.byProgress;
   if (value.nextAt && iso(value.nextAt)) trace.nextAt=iso(value.nextAt);
   if (typeof value.accepted==='boolean') trace.accepted=value.accepted;
@@ -194,14 +194,15 @@ function stockRunEvidence(before, after) {
   const row=after.results?.[index];
   const matches=row?.number===number && after.round && after.round.number===after.resultRound?.number;
   const retry=after.state==='pending' && after.retry>0;
-  const outcome=after.state==='review'?'review':after.state==='cancelled'?'cancelled':retry?'retry':
+  const recheck=after.state==='pending' && after.readRetry>0;
+  const outcome=after.state==='review'?'review':after.state==='cancelled'?'cancelled':recheck?'recheck':retry?'retry':
     matches && row.status?.includes('跳过')?'skipped':after.percent!=null?'watching':
     tracking?'advanced':matches && row.status==='快麦已受理'?'accepted':undefined;
   return stockTrace({number,position:index+1,total:before.rules?.length,round:after.round?.number,
     phase:tracking?'watch':after.reviewStep||'submit',outcome,byProgress:before.byProgress,
-    minutes:before.minutes,retry:retry?after.retry:before.retry,percent:matches?row.percent:null,
+    minutes:before.minutes,readRetry:after.readRetry||before.readRetry,retry:retry?after.retry:before.retry,percent:matches?row.percent:null,
     accepted:matches && row.status==='快麦已受理'?true:undefined,
-    nextAt:after.state==='pending' && after.percent==null?after.nextAt:null});
+    nextAt:after.state==='pending' && (after.percent==null || recheck)?after.nextAt:null});
 }
 
 // Keep the latest incidents and the events leading up to each, even on a noisy machine.
@@ -784,7 +785,9 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
       finishedAt:iso(resultRound.finishedAt)} : null;
     const counts = Array.isArray(results) ? {accepted:results.filter(row=>row?.status==='快麦已受理').length, total:results.length} : null;
     const tracking = state === 'pending' && Number.isFinite(record.percent);
-    const next = tracking ? {percent:record.percent,number:numberOrNull(record.rules?.[record.index]?.number)}
+    const next = tracking ? {percent:record.percent,
+      ...(record.readRetry && {readRetry:record.readRetry,at:iso(record.nextAt),reason:clean(record.message,240)}),
+      number:numberOrNull(record.rules?.[record.index]?.number)}
       : state === 'pending' ? {
       at:iso(record.nextAt), number:numberOrNull(record.rules?.[record.index]?.number),
       retry:Boolean(record.retry),
@@ -803,7 +806,7 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
       }
       evidence.review = {
         number:numberOrNull(rule?.number), position:Number.isSafeInteger(record.index)?record.index+1:null,
-        step, at:iso(record.reviewAt), startedAt:iso(record.ruleStartedAt),
+        ...(record.canResume && {canResume:true}), step, at:iso(record.reviewAt), startedAt:iso(record.ruleStartedAt),
         percent:numberOrNull(record.percent), reason:clean(reason,240),
         mode:record.byProgress?'进度达 80% 继续':record.minutes?'固定间隔 '+record.minutes+' 分钟':null,
       };

@@ -106,7 +106,11 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
   }
   const schedule = createErpStockSchedule({
     watch, stopWatch,
-    file:path.join(root, 'schedule.json'), execute:uploadOne, notify:notifySchedule, now,
+    file:path.join(root, 'schedule.json'), execute:uploadOne, now,
+    notify:status=>{
+      if(status.canResume)catalog=null;
+      notifySchedule(status);
+    },
   });
   const describeRules = rules => rules.map(rule => `${rule.number}. ${rule.name}（优先级 ${rule.priority} · ${rule.created_at}）`).join('\n');
 
@@ -153,12 +157,13 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
       const minutes = value === 'progress' ? value : parseInterval(value);
       const prior = schedule.status();
       if (['pending','running','stopping'].includes(prior?.state)) throw Error('请先停止当前上传任务。');
+      const warning=prior?.canResume?'将替换暂停的队列，从头上传，可能重复提交。若要续接，请取消并选择「继续跟进原任务」。\n\n':'';
       const confirmation = await dialog.showMessageBox(win, {
         type:'question', buttons:['取消','确认上传'], defaultId:0, cancelId:0,
         message:'按顺序上传所选的 ' + selected.length + ' 条规则？',
-        detail:minutes==='progress'
+        detail:warning+(minutes==='progress'
           ? '本次只执行一轮，第一条立即开始，当前任务达到 80% 后继续下一条。\n\n'+describeRules(selected)
-          : '本次只执行一轮，第一条立即开始，之后每隔 ' + minutes + ' 分钟执行下一条。\n\n' + describeRules(selected),
+          : '本次只执行一轮，第一条立即开始，之后每隔 ' + minutes + ' 分钟执行下一条。\n\n' + describeRules(selected)),
       });
       if (confirmation.response !== 1) return null;
       schedule.schedule(minutes,selected,catalog.fingerprint,catalog.session,'once');
@@ -175,6 +180,20 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     scheduleDue: schedule.isDue,
     runScheduled: schedule.runDue,
     cancelSchedule: schedule.cancel,
+    async resumeSchedule() {
+      const prior=schedule.status();
+      if (!prior?.canResume) throw Error('当前没有可以继续跟进的原任务。');
+      if (!catalog) throw Error('请先点击「读取规则」核对登录和规则清单。');
+      const current=prior.rules[prior.index];
+      const mode=prior.mode==='once'?'本轮结束后停止。':'本轮结束后继续循环。';
+      const answer=await dialog.showMessageBox(win,{
+        type:'question',buttons:['取消','继续跟进'],defaultId:0,cancelId:0,
+        message:'继续跟进第 '+prior.round.number+' 轮的「'+current.name+'」？',
+        detail:'先查询原任务，不重复提交当前规则。达到 80% 后按原队列继续上传。'+mode+
+          '\n使用暂停时保存的顺序，不使用新勾选的规则。\n\n'+describeRules(prior.rules),
+      });
+      return answer.response===1 ? schedule.resume(catalog.fingerprint,catalog.session) : null;
+    },
     cancelRetry() {
       const current = schedule.status();
       if (!current?.retry || current.state !== 'pending') return false;
@@ -186,11 +205,12 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
       if (!catalog) throw Error('请先读取库存规则。');
       const rules = selectedRules(catalog.rules,numbers);
       const minutes = value === 'progress' ? value : parseInterval(value);
-      const replacing = schedule.status()?.state === 'pending';
+      const prior=schedule.status();
+      const replacing = prior?.state === 'pending';
       const result = await dialog.showMessageBox(win, {
         type:'question', buttons:['取消', '启用循环'], defaultId:0, cancelId:0,
         message:minutes==='progress'?`按以下顺序循环上传 ${rules.length} 条规则？`:`每隔 ${minutes} 分钟上传一条，循环执行所选的 ${rules.length} 条规则？`,
-        detail:[replacing ? '将替换当前任务，从第一条重新开始。' : '',
+        detail:[prior?.canResume?'将替换暂停的队列，从头上传，可能重复提交。若要续接，请取消并选择「继续跟进原任务」。':'',replacing ? '将替换当前任务，从第一条重新开始。' : '',
           minutes==='progress'?'立即开始，当前任务达到 80% 即执行下一条，最后一条达到 80% 后回到第一条。':
           '第一条立即开始，最后一条之后按相同间隔回到第一条，直到停止。',
           '请保持电脑唤醒、工具箱运行及快麦登录。', describeRules(rules)].filter(Boolean).join('\n\n'),

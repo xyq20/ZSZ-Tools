@@ -464,6 +464,9 @@ function refreshErpRulesActions(locked){
  erpRuleField('gap').hidden=byProgress;
  const validGap=byProgress||/^\d+$/.test(gap.value)&&gap.validity.valid;
  erpRuleField('schedule-save').hidden=once||tracking;
+ const resume=erpRuleField('schedule-resume');
+ resume.hidden=!erpSchedule?.canResume;
+ resume.disabled=locked||!erpRulesReady;
  erpRuleField('timing-hint').textContent=byProgress?
    '首条立即上传，每 5 秒查询快麦任务进度，达到 80% 后继续下一条。循环时按相同顺序从头开始。':(once?'本次只执行一轮。':
    '启用循环后立即上传第一条，最后一条之后按相同间隔回到第一条。')+
@@ -481,6 +484,7 @@ function refreshErpRulesActions(locked){
 }
 function renderErpSchedule(schedule){
  const previous=erpSchedule;
+ if(schedule?.canResume && !previous?.canResume)erpRulesReady=false;
  erpSchedule=schedule;
  const status=erpRuleField('schedule-status');
  const list=erpRuleField('schedule-rules');
@@ -507,12 +511,14 @@ function renderErpSchedule(schedule){
    stopping:'即将停止',review:'请核对结果',completed:'已完成',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
   const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
    day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
-  const next=waiting&&!tracking?'下次北京时间 '+clock.format(schedule.nextAt):'';
+  const next=waiting&&schedule.readRetry?'下次重查（北京时间）'+clock.format(schedule.nextAt):
+    waiting&&!tracking?'下次北京时间 '+clock.format(schedule.nextAt):'';
   const round=schedule.round&&schedule.mode!=='once'?'第 '+(schedule.round.number+(starting?1:0))+' 轮':'';
   const current=target&&(waiting||schedule.state==='running'||schedule.state==='review')?(waiting&&!tracking&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
   const gap=schedule.byProgress?'进度达 80% 继续':schedule.minutes?'每 '+schedule.minutes+' 分钟一条':'';
   const paused=schedule.state==='review'&&schedule.percent!=null?'最后进度 '+schedule.percent+'%':'';
-  status.textContent=[gap,tracking?'任务中心 '+schedule.percent+'%':label,round,current,paused,next,schedule.message].filter(Boolean).join(' · ');
+  const resumeHint=schedule.canResume?'请先读取规则，再点击「继续跟进原任务」。':'';
+  status.textContent=[gap,tracking?'任务中心 '+schedule.percent+'%':label,round,current,paused,next,schedule.message,resumeHint].filter(Boolean).join(' · ');
   const results=new Map((schedule.results||[]).map(row=>[row.number,row.status]));
   const summary=erpRuleField('details').querySelector('summary');
   summary.textContent=schedule.resultRound?'第 '+schedule.resultRound.number+' 轮受理记录（北京时间 '+clock.format(schedule.resultRound.finishedAt)+'）':
@@ -630,6 +636,10 @@ erpRuleField('retry-cancel').addEventListener('click',async event=>{
  finally{button.disabled=false;}
 });
 erpRuleField('gap-count').addEventListener('input',refreshActions);
+erpRuleField('schedule-resume').addEventListener('click',()=>run('erp-stock-rules',async()=>{
+ const schedule=await call('erp-stock-rules-schedule-resume');
+ if(schedule)renderErpSchedule(schedule);
+}));
 erpRuleField('schedule-save').addEventListener('click',()=>run('erp-stock-rules',async()=>{
  const schedule=await call('erp-stock-rules-schedule-save',checkedErpRules(),erpTiming());
  if(schedule)renderErpSchedule(schedule);

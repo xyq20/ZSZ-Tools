@@ -68,6 +68,10 @@ async function check() {
         global.scheduled={state:'pending',minutes:Number(count),mode:'continuous',
           nextAt:Date.now()+30000,rules:numbers.map(number=>rules[number-1])};data=global.scheduled;
       }
+      if(id==='erp-stock-rules-schedule-resume'){
+        global.scheduled={...global.scheduled,state:'pending',canResume:false,readRetry:1,nextAt:Date.now()+60000};
+        data=global.scheduled;
+      }
       if(id==='erp-stock-rules-schedule-interval'){
         global.scheduled={...global.scheduled,minutes:Number(numbers),nextAt:Date.now()+45000};data=global.scheduled;
       }
@@ -251,6 +255,19 @@ async function check() {
     await cancel.click();
     await page.locator('#erp-stock-rules-schedule-status').getByText(/已停止/).waitFor();
     assert(await cancel.isHidden());
+    await desktop.evaluate(()=>{
+      global.scheduled={...global.scheduled,state:'review',canResume:true,percent:50,index:0,byProgress:true};
+      global.win.webContents.send('fixture-progress',{tool:'erp-stock-rules',batch:{schedule:global.scheduled}});
+    });
+    const resume=page.getByRole('button',{name:'继续跟进原任务'});
+    await resume.waitFor();
+    assert(await resume.isDisabled());
+    await page.locator('#erp-stock-rules-list').click();
+    await resume.click();
+    await page.locator('#erp-stock-rules-schedule-status').filter({hasText:'下次重查（北京时间）'}).waitFor();
+    assert(await resume.isHidden());
+    assert.equal(await page.locator('#erp-stock-rules-batch-count').textContent(),'50%');
+    await cancel.click();
     assert.deepEqual(pageErrors,[]);
     console.log('项目总览与库存规则通过：双窗口尺寸、项目导航、筛选、跨筛选勾选、预检、启用循环、调整间隔和停止循环。');
   } finally {

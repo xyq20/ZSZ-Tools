@@ -248,11 +248,13 @@ function setupDiagnostics({tools,request,toast}) {
         review.number&&'规则编号 '+review.number,phase,review.percent!=null&&'最后进度 '+review.percent+'%']
         .filter(Boolean).join(' · '));
       if (review.reason) lines.push('暂停原因 · '+review.reason);
+      if (review.canResume) lines.push('读取规则后可继续跟进原任务。');
       if (review.startedAt || review.at) lines.push([review.startedAt&&'本条开始 '+format(review.startedAt),
         review.at&&'暂停 '+format(review.at)].filter(Boolean).join(' · '));
     }
     if (stock.next?.percent!=null) lines.push('跟进规则 '+stock.next.number+' · 任务进度 '+stock.next.percent+'% · 达到 80% 继续');
-    if (stock.next?.at) lines.push([stock.next.retry?'重试':'下次执行',format(stock.next.at),
+    if (stock.next?.readRetry) lines.push(stock.next.reason,'下次只读重查 · '+format(stock.next.at));
+    else if (stock.next?.at) lines.push([stock.next.retry?'重试':'下次执行',format(stock.next.at),
       stock.next.number && '规则编号 '+stock.next.number].filter(Boolean).join(' · '));
     if (stock.current) lines.push(`最近执行 第 ${stock.current.number} 轮 · 开始 ${format(stock.current.startedAt)}`);
     if (stock.counts) lines.push([
@@ -292,14 +294,14 @@ function setupDiagnostics({tools,request,toast}) {
 
   function eventText(row,details=false) {
     const trace=row.stock;
-    const outcome={retry:'快麦忙，等待重试',accepted:'快麦已受理',watching:'已受理，跟进中',advanced:'已达到继续条件',
+    const outcome={recheck:'等待重查原任务',retry:'快麦忙，等待重试',accepted:'快麦已受理',watching:'已受理，跟进中',advanced:'已达到继续条件',
       skipped:'快麦忙，本轮跳过',review:'暂停待核对',cancelled:'已停止'}[trace?.outcome];
     const phase={submit:'提交',bind:'关联任务',watch:'跟进进度'}[trace?.phase];
     const line=[format(row.at),outcome||(row.ok?'已返回':'失败'),row.action,Number.isFinite(row.ms)&&row.ms+' ms',
       trace?.round&&'第 '+trace.round+' 轮',trace?.position&&'队列 '+trace.position+'/'+trace.total,
       trace?.number&&'规则 #'+trace.number,phase,trace?.byProgress?'80% 模式':trace?.minutes&&trace.minutes+' 分钟间隔',
-      trace?.retry&&'重试 '+trace.retry,trace?.percent!=null&&trace.percent+'%',trace?.nextAt&&'下次 '+format(trace.nextAt),
-      trace?.accepted&&['review','cancelled'].includes(trace.outcome)&&'快麦已受理',row.code&&'错误码 '+row.code].filter(Boolean);
+      trace?.readRetry&&'进度重查 '+trace.readRetry,trace?.retry&&'重试 '+trace.retry,trace?.percent!=null&&trace.percent+'%',trace?.nextAt&&'下次 '+format(trace.nextAt),
+      trace?.accepted&&['review','cancelled','recheck'].includes(trace.outcome)&&'快麦已受理',row.code&&'错误码 '+row.code].filter(Boolean);
     if(!details) return line.join(' · ');
     const info=[row.version&&'v'+row.version, row.id&&'任务编号 '+row.id,
       Number.isFinite(row.ms)&&'开始 '+format(Date.parse(row.at)-row.ms),row.source].filter(Boolean);
@@ -312,7 +314,8 @@ function setupDiagnostics({tools,request,toast}) {
     const shown=new Set();
     for(const incident of group.incidents.slice(0,detailed?10:3)) {
       const current=Date.parse(incident.at)>=Date.parse(snapshot.processStartedAt);
-      lines.push((current?'本次运行失败':'历史失败')+(incident.count>1?' · 共 '+incident.count+' 次，最早 '+format(incident.firstAt):''),
+      const label=incident.stock?.outcome==='recheck'?'进度查询中断':current?'本次运行失败':'历史失败';
+      lines.push(label+(incident.count>1?' · 共 '+incident.count+' 次，最早 '+format(incident.firstAt):''),
         eventText(incident,true));
       shown.add(incident.id);
       for(const entry of incident.prior||[]) {

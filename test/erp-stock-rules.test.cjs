@@ -204,3 +204,39 @@ test('stopping a capacity retry preserves the current position',async t=>{
   assert.equal(await next(),undefined);
   assert.equal(tool.cancelRetry(),false);
 });
+
+test('login pause requires verified catalog and confirmation, resume watches original job without upload',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'stock-login-'));
+ t.after(()=>fs.rm(root,{recursive:true,force:true}));
+ let session='a',response=1;
+ const jobs=[];
+ const make=()=>createErpStockRulesTool({app:{getPath:()=>root},progress:()=>{},getCookies:async()=>[],
+  notifySchedule:()=>{},dialog:{showMessageBox:async()=>({response})},
+  runner:async(_,job)=>{
+   jobs.push(job.action);
+   if(job.action==='list')return {session,fingerprint:'f',rules:[{name:'example',number:1,manual_status:'启用',created_at:'2026-01-01'}]};
+   if(job.action==='upload')return {complete:true,rows:[{number:1,status:'快麦已受理'}],
+    task:{id:15,host:'erp1.superboss.cc',opTime:1000,percent:50}};
+   return jobs.filter(a=>a==='watch').length===1?{id:15,loginRequired:'业务码 901'}:{id:15,percent:85};
+  }});
+ let tool=make();
+ await tool.list();
+ await tool.upload([1],'progress');
+ const paused=await tool.runScheduled();
+ assert.equal(paused.state,'review');
+ assert.equal(paused.canResume,true);
+ tool=make();
+ await assert.rejects(tool.resumeSchedule(),/读取规则/);
+ session='b';
+ await tool.list();
+ await assert.rejects(tool.resumeSchedule(),/账号或规则清单/);
+ session='a';
+ await tool.list();
+ response=0;
+ assert.equal(await tool.resumeSchedule(),null);
+ assert.equal(tool.scheduleDue(),false);
+ response=1;
+ await tool.resumeSchedule();
+ assert.equal((await tool.runScheduled()).state,'completed');
+ assert.deepEqual(jobs,['list','upload','watch','list','list','watch']);
+});

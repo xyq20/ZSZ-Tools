@@ -366,3 +366,83 @@ test('an accepted rule that cannot bind keeps the review stage across restarts w
   assert.deepEqual(restored.status(),state);
   assert.equal(calls,1);
 });
+
+test('read failures back off across restarts, only check the same task and never advance from 50%',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'stock-read-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ let clock=start;
+ const uploaded=[];
+ let response={readFailure:'任务列表接口 · HTTP 200 · 业务码 13'};
+ const options={file:path.join(root,'schedule.json'),now:()=>clock,notify:()=>{},
+  execute:async({numbers:[number]})=>{
+   uploaded.push(number);
+   return {complete:true,rows:[{number,status:'快麦已受理'}],task:{id:66,opTime:start,host:'erp1.superboss.cc',percent:10}};
+  },
+  watch:async(job,report)=>{
+   assert.equal(job.action,'watch');
+   assert.equal(job.task.id,66);
+   if(job.task.percent===10)report(50);
+   return {id:66,...response};
+  }};
+ let s=createErpStockSchedule(options);
+ s.schedule('progress',[...rules,{...rules[0],number:7}],'catalog','account');
+ await s.runDue();
+ for(const [i,delay] of [1,3,5].entries()){
+  const r=await s.runDue();
+  assert.equal(r.readRetry,i+1);
+  assert.equal(r.percent,50);
+  assert.equal(r.nextAt,clock+delay*minute);
+  s=createErpStockSchedule(options);
+  clock=r.nextAt-1;
+  assert.equal(s.isDue(),false);
+  clock++;
+ }
+ const paused=await s.runDue();
+ assert.equal(paused.canResume,true);
+ assert.equal(paused.state,'review');
+ assert.deepEqual(uploaded,[2]);
+ assert.throws(()=>s.resume('catalog','other'),/变化/);
+ assert.throws(()=>s.resume('changed','account'),/变化/);
+ s.resume('catalog','account');
+ response={percent:79};
+ assert.equal((await s.runDue()).index,0);
+ response={readFailure:'超时'};
+ assert.equal((await s.runDue()).readRetry,1);
+ clock+=minute;
+ response={percent:81};
+ assert.equal((await s.runDue()).index,1);
+ assert.deepEqual(uploaded,[2]);
+ await s.runDue();
+ assert.deepEqual(uploaded,[2,7]);
+ response={readFailure:'断线'};
+ assert.equal((await s.runDue()).readRetry,1);
+ s.cancel();
+ clock+=minute;
+ assert.equal(createErpStockSchedule(options).status().state,'cancelled');
+ assert.equal(s.isDue(),false);
+});
+
+test('0.4.99 interrupted read can be resumed explicitly but a terminal failure cannot',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'stock-legacy-read-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const file=path.join(root,'schedule.json');
+ const selected=Array.from({length:18},(_,i)=>({...rules[0],number:i===3?26:i+1}));
+ const record={version:2,state:'review',mode:'continuous',byProgress:true,index:3,minutes:10,retry:0,
+  session:'account',fingerprint:'catalog',rules:selected,nextAt:start,ruleStartedAt:start,round:{number:5,startedAt:start},
+  resultRound:{number:5,startedAt:start,finishedAt:start},reviewStep:'watch',
+  task:{id:89,opTime:start,host:'erp1.superboss.cc',percent:50},
+  results:selected.map(({number},i)=>({number,status:i<=3?'快麦已受理':'未处理'})),
+  message:'已受理，进度待核实。快麦任务中心连续 3 次查询失败（任务中心业务请求被拒绝），请核对任务。'};
+ await writeFile(file,JSON.stringify(record));
+ const options={file,now:()=>start,notify:()=>{},watch:async()=>({id:89,percent:100})};
+ const s=createErpStockSchedule(options);
+ assert.equal(s.isDue(),false);
+ assert.equal(s.status().canResume,true);
+ s.resume('catalog','account');
+ const next=await s.runDue();
+ assert.equal(next.index,4);
+ assert.equal(next.round.number,5);
+ assert.equal(next.results[3].percent,100);
+ await writeFile(file,JSON.stringify({...record,message:'库存任务已终止、失败或状态异常'}));
+ assert.throws(()=>createErpStockSchedule(options).resume('catalog','account'),/没有可以继续/);
+});

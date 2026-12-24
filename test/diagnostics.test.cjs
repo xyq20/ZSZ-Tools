@@ -489,3 +489,18 @@ test('stock trace keeps submitted index across advancement and distinguishes ret
  assert.equal(advanced.percent,83);
  assert.equal(advanced.outcome,'advanced');
 });
+
+test('scheduled read retries keep their timing and last percent separate from upload retries',()=>{
+ const {stockRunEvidence}=require('../business/diagnostics.cjs');
+ const before={index:3,rules:[{},{},{},{number:26}],byProgress:true,percent:50,retry:0};
+ const after={...before,state:'pending',round:{number:5},resultRound:{number:5},readRetry:1,
+  nextAt:Date.parse('2026-12-24T05:01:10+08:00'),results:[{},{},{},{number:26,status:'快麦已受理',percent:50}]};
+ const trace=stockRunEvidence(before,after);
+ assert.equal(trace.outcome,'recheck');
+ assert.equal(trace.phase,'watch');
+ assert.equal(trace.nextAt,'2026-12-23T21:01:10.000Z');
+ assert.equal(trace.readRetry,1);
+ assert.equal(trace.retry,0);
+ assert.equal(trace.accepted,true);
+ assert.equal(trace.percent,50);
+});

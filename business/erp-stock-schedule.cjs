@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const STATES = ['pending', 'running', 'stopping', 'review', 'cancelled', 'completed'];
+const READ_RETRY_MINUTES = [1, 3, 5];
 const RETRY_MS = 5 * 60_000;
 const MAX_RETRIES = 5;
 const SKIPPED = `重试 ${MAX_RETRIES} 次仍未受理，本轮跳过`;
@@ -57,7 +58,9 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     if (saved.task && (!saved.byProgress || saved.retry || !validTask(saved.task) ||
         saved.results?.[saved.index]?.number !== saved.rules[saved.index].number ||
         saved.results[saved.index].status !== '快麦已受理')) throw Error('Invalid task');
-    if (saved.state === 'pending' && (saved.index || saved.retry || saved.task)) {
+    if (saved.readRetry != null && (!Number.isInteger(saved.readRetry) || saved.readRetry < 0 ||
+        saved.readRetry > READ_RETRY_MINUTES.length || (saved.readRetry && !saved.task))) throw Error('Invalid read retry');
+    if ((saved.state === 'pending' && (saved.index || saved.retry)) || saved.task) {
       if (!validRound(saved.round) ||
           !validTime(saved.ruleStartedAt) || saved.resultRound?.number !== saved.round.number ||
           !saved.rules.slice(0,saved.index).every((rule,i) =>
@@ -76,11 +79,18 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     if (error.code !== 'ENOENT') plan = {state:'invalid', message:'无法读取本机定时记录，请重新设置。'};
   }
 
+  function canResume() {
+    // Also recognize the last v0.4.99 read interruption. Never revive an unbound submission.
+    return Boolean(plan?.state==='review' && plan.task && plan.reviewStep==='watch' &&
+      (plan.readPaused===true || plan.message?.startsWith('已受理，进度待核实。快麦任务中心连续 3 次查询失败')));
+  }
+
   function status() {
     if (!plan) return null;
     const {state, nextAt, minutes, rules, message, results, round, resultRound} = plan;
     const {mode, index, retry} = plan;
     return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry,
+      ...(canResume() && {canResume:true}), ...(plan.readRetry && {readRetry:plan.readRetry}),
       byProgress:plan.byProgress, percent:plan.task?.percent, reviewAt:plan.reviewAt,
       reviewStep:plan.reviewStep, ruleStartedAt:plan.ruleStartedAt};
   }
@@ -174,11 +184,11 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       const updated = {...task, percent};
       if (!validTask(updated)) throw Error('快麦任务进度无效。');
       const results = plan.results.map((row,i)=>i === index ? {...row,percent} : row);
-      const next = {...plan, results, task:updated};
+      const next = {...plan, results, task:updated, readRetry:0, message:''};
       if (percent >= 80) {
         delete next.task;
         save(advance(next, now()));
-      } else if (percent !== plan.task.percent) save(next);
+      } else if (percent !== plan.task.percent || plan.readRetry) save(next);
     };
     checking = true;
     try {
@@ -187,7 +197,18 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       });
       if (current() && !result?.cancelled) {
         if (result?.id !== task.id) throw Error('快麦任务编号变化。');
-        update(result.percent);
+        if (result.readFailure || result.loginRequired) {
+          const attempt=plan.readRetry||0;
+          const minutes=READ_RETRY_MINUTES[attempt];
+          if (!result.loginRequired && minutes) {
+            // Retain the binding, not the upload job. This timer can only enter checkTask().
+            save({...plan,readRetry:attempt+1,nextAt:now()+minutes*60_000,
+              message:result.readFailure+'。仅重查原任务进度（'+(attempt+1)+'/'+READ_RETRY_MINUTES.length+'）。'});
+          } else {
+            const reason=result.loginRequired || result.readFailure+'。自动重查已用完。';
+            save({...plan,state:'review',readPaused:true,message:'快麦已受理。'+reason+' 核对后可继续跟进原任务。'});
+          }
+        } else update(result.percent);
       }
     } catch (error) {
       if (current()) save({...plan,state:'review',message:'已受理，进度待核实。'+error.message});
@@ -244,6 +265,13 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       return save({version:2, mode, minutes, byProgress, index:0, retry:0, state:'pending',
         nextAt:now(), rules, fingerprint, session});
     },
+    resume(fingerprint,session) {
+      if (checking || !canResume()) throw Error('当前没有可以继续跟进的原任务。');
+      if (!session || !fingerprint || session!==plan.session || fingerprint!==plan.fingerprint)
+        throw Error('快麦账号或规则清单已变化，请核对原任务。');
+      return save({...plan,state:'pending',nextAt:now(),readRetry:0,readPaused:false,
+        reviewStep:undefined,reviewAt:undefined,message:''});
+    },
     updateInterval(value) {
       if (plan?.state !== 'pending' || plan.byProgress) throw Error('当前没有可调整的上传任务。');
       const minutes = parseInterval(value);
@@ -258,7 +286,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       if (plan?.state !== 'pending') throw Error('当前没有等待执行的上传任务。');
       if (checking) stopWatch?.();
       const results = plan.results?.map(row=>row.status==='等待重试' ? {...row,status:'未提交'} : row);
-      return save({...plan, results, state:'cancelled', task:undefined, retry:0, message:plan.task?'已停止跟进，快麦已受理的任务仍会继续。':undefined});
+      return save({...plan, results, state:'cancelled', task:undefined, retry:0, readRetry:0, message:plan.task?'已停止跟进，快麦已受理的任务仍会继续。':undefined});
     },
     runDue,
   };

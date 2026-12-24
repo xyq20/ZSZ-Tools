@@ -507,28 +507,46 @@ def select_rules(rules, numbers):
     return selected
 
 
+class TaskReadError(RuntimeError):
+    """A read-only request failed without an explicit login or permission denial."""
+
+
 def task_snapshot(page):
     """Only query the current ERP shard. Use server time so local clock skew cannot select an older task."""
     origin = urlsplit(page.url)
     if not is_erp_location(origin) or origin.path != "/index.html":
-        raise RuntimeError("快麦任务中心登录已失效。")
+        raise PersonNeeded("快麦任务中心登录已失效，请读取规则后登录。")
     snapshot = page.evaluate("""
       async origin => {
         if (location.origin !== origin) return null;
         const get = async path => {
-          const r = await fetch(path, {credentials:'same-origin', mode:'same-origin', cache:'no-store',
-            redirect:'error', signal:AbortSignal.timeout(8000), headers:{'X-Requested-With':'XMLHttpRequest'}});
-          if (!r.ok) throw Error('任务中心 HTTP '+r.status);
-          const j = await r.json();
-          if (j.result !== 1) throw Error('无法查看库存任务');
+          // Do not expose response text, query parameters, credentials or personal data.
+          const endpoint = path.split('?')[0];
+          const failure = (kind, status, code=null) => ({failure:true, endpoint, kind, status, code});
+          let r;
+          try {
+            r = await fetch(path, {credentials:'same-origin', mode:'same-origin', cache:'no-store',
+              redirect:'error', signal:AbortSignal.timeout(8000), headers:{'X-Requested-With':'XMLHttpRequest'}});
+          } catch (error) {
+            return failure(error.name==='TimeoutError'?'timeout':'network', null);
+          }
+          if (!r.ok) return failure('http', r.status);
+          let j;
+          try { j = await r.json(); } catch { return failure('json', r.status); }
+          if (j?.result !== 1) {
+            const code = /^-?[0-9]{1,9}$/.test(String(j?.result)) ? Number(j.result) : null;
+            return failure('business', r.status, code);
+          }
           return {time:Date.parse(r.headers.get('Date')), data:j.data};
         };
         const user = await get('/user/info');
+        if (user.failure) return user;
         const now = user.time;
         if (!Number.isFinite(now)) return null;
         const params = new URLSearchParams({startTime:now-7*86400000, endTime:now+60000, module:0,
           status:'', pageNo:1, pageSize:50, api_name:'item_task_pages'});
         const tasks = await get('/item/task/pages?'+params);
+        if (tasks.failure) return tasks;
         if (!Array.isArray(tasks.data?.list)) return null;
         const {name,nick,companyId,id} = user.data;
         return {time:tasks.time, account:[String(companyId),String(id)], staff:[name,nick].filter(Boolean),
@@ -536,6 +554,21 @@ def task_snapshot(page):
             ({id,content,opTime,module,progress,status,staffName}))};
       }
     """, f"https://{origin.hostname}")
+    if snapshot and snapshot.get("failure"):
+        endpoint = "账号接口" if snapshot["endpoint"] == "/user/info" else "任务列表接口"
+        status, code = snapshot["status"], snapshot["code"]
+        category = {"network": "网络请求失败", "timeout": "请求超时", "json": "响应格式异常",
+                    "business": "业务请求被拒绝", "http": "请求失败"}[snapshot["kind"]]
+        detail = f"{origin.hostname} · {endpoint} · {category}"
+        if status is not None:
+            detail += f" · HTTP {status}"
+        if code is not None:
+            detail += f" · 业务码 {code}"
+        if status == 401 or code == 901:
+            raise PersonNeeded(f"快麦要求重新登录（{detail}）。请点击「读取规则」登录。")
+        if status == 403:
+            raise RuntimeError(f"快麦拒绝访问（{detail}），请核对权限。")
+        raise TaskReadError(detail)
     if not snapshot or not snapshot['time'] or not snapshot['staff']:
         raise RuntimeError("无法核对快麦任务中心的时间或操作人。")
     return snapshot
@@ -585,6 +618,8 @@ def new_task(before, current, name):
 
 def task_error_detail(error):
     """Report only known failure categories; Chrome exceptions can contain profile paths and request data."""
+    if isinstance(error, TaskReadError):
+        return str(error)
     text = str(error)
     match = re.search(r"任务中心 HTTP [1-5][0-9]{2}|net::ERR_[A-Z_]{2,64}", text)
     if match:
@@ -610,7 +645,7 @@ def bind_task(page, before, name, session):
             page.wait_for_timeout(2000)
         try:
             current = task_snapshot(page)
-        except Error as exc:
+        except (Error, TaskReadError) as exc:
             failures += 1
             if failures >= 3:
                 raise RuntimeError(f"关联新任务时连续 3 次读取任务中心失败（{task_error_detail(exc)}）。") from None
@@ -661,6 +696,8 @@ def watch_task(job, report):
     for attempt in range(3):
         try:
             return watch_once(job, report)
+        except PersonNeeded as exc:
+            return {"id": job["task"]["id"], "loginRequired": str(exc)}
         except Error as exc:
             if attempt == 2:
                 reason = "打开任务中心超时" if isinstance(exc, TimeoutError) else "无法连接快麦专用 Chrome 或任务中心"
@@ -694,12 +731,13 @@ def watch_once(job, report):
             while not cancel.exists():
                 try:
                     percent = tracked_percent(task_snapshot(page), job)
-                except (Error, ProgressPending) as exc:
+                except (Error, TaskReadError, ProgressPending) as exc:
                     failures += 1
                     if failures >= 3:
                         if isinstance(exc, ProgressPending):
                             raise
-                        raise RuntimeError(f"快麦任务中心连续 3 次查询失败（{task_error_detail(exc)}），请核对任务。") from None
+                        # Release Chrome before the scheduler waits. Keep the original task binding.
+                        return {"id": task["id"], "readFailure": f"连续 3 次查询失败（{task_error_detail(exc)}）"}
                 else:
                     failures = 0
                     if percent >= 80 or time.monotonic() >= deadline:
