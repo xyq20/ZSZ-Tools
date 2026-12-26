@@ -1,5 +1,5 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
-const {scanFolder,productQuery,productNameFromFile,productSearchQueries,matchProducts}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'catalog');
+const {scanFolder,productQuery,productNameFromFile,productSearchQueries,matchProducts,resolveProducts}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'catalog');
 const {generateChoices,validTopic}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'model');
 const {assertRunnable,readState,writeState}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'state');
 const {searchProductResults}=require((require('node:fs').existsSync(require('node:path').join(__dirname,'../scripts/validate-choices.js'))?'../scripts/':'../modules/taobao/scripts/')+'platform');
@@ -70,6 +70,61 @@ test('middle dots have a space-separated search fallback without widening the pr
  assert.deepEqual(productSearchQueries('劳动节4.0皮带.mp4'),['劳动节4.0皮带','劳动节4.0']);
 });
 
+test('one video can link two styles, including every matching listing for each style',async()=>{
+ const jacket={id:'11',title:'【鏖战】夹克'};
+ const pants={id:'21',title:'【可可西里】工装裤'};
+ const other={id:'22',title:'【可可西里·加厚】工装裤'};
+ const catalog=new Map([
+  ['鏖战',[jacket,{...jacket,id:'12'},jacket]],
+  ['可可西里',[other,pants]],
+ ]);
+ for(const separator of [' ', '  ', '，', ',', '、', '+', ' ＋ ']){
+  const file='鏖战'+separator+'可可西里 1.mp4';
+  const products=await resolveProducts(file,async query=>catalog.get(query)||[other,jacket,pants]);
+  assert.deepEqual(products.map(p=>[p.id,p.query]),[['11','鏖战'],['12','鏖战'],['21','可可西里']]);
+ }
+});
+
+test('a full style name wins over splitting, and each style can use its own fallback',async()=>{
+ const calls=[];
+ const product={id:'8',title:'【战术裤·升级版】工装裤'};
+ const products=await resolveProducts('战术裤 升级版 1.mp4',async query=>{
+  calls.push(query);
+  return [product];
+ });
+ assert.deepEqual(calls,['战术裤 升级版']);
+ assert.deepEqual(products.map(p=>p.id),['8']);
+ const catalog=new Map([['殿堂 中',[{id:'1',title:'【殿堂·中】短靴'}]],['战术裤 升级版',[product]]]);
+ const pair=await resolveProducts('殿堂·中，战术裤 升级版 3.mp4',async query=>catalog.get(query)||[]);
+ assert.deepEqual(pair.map(p=>p.query),['殿堂 中','战术裤 升级版']);
+});
+
+test('a known video shorthand resolves to the verified style, never a sibling variant',async()=>{
+ const jacket={id:'11',title:'【鏖战】立领夹克'};
+ const shorts={id:'21',title:'【可可西里（短篇）】工装短裤'};
+ const pants={id:'22',title:'【可可西里-盗猎】直筒工装裤'};
+ const catalog=new Map([['鏖战',[jacket]],['可可西里',[shorts,pants]]]);
+ for(const file of ['鏖战 可可西里.mp4','鏖战,可可西里.mp4']){
+  const matches=await resolveProducts(file,async query=>catalog.get(query)||[]);
+  assert.deepEqual(matches.map(p=>p.id),['11','22']);
+ }
+ assert.deepEqual(matchProducts([shorts,pants],'可可西里（短篇）'),[shorts]);
+ assert.deepEqual(matchProducts([shorts],'可可西里'),[]);
+ assert.deepEqual(matchProducts([pants,{id:'23',title:'【可可西里】原款'}],'可可西里').map(p=>p.id),['23']);
+ assert.deepEqual(matchProducts([{id:'31',title:'【其他款-新款】裤子'}],'其他款'),[]);
+});
+
+test('a dual-style video must match both styles and stay within six unique listings',async()=>{
+ const lookup=async query=>query==='鏖战'?[{id:'11',title:'【鏖战】夹克'}]:[];
+ await assert.rejects(resolveProducts('鏖战 可可西里.mp4',lookup),/可可西里.*未匹配/);
+ await assert.rejects(resolveProducts('鏖战，可可西里.mp4',async()=>[{id:'1',title:'【鏖战】【可可西里】套装'}]),/不同商品/);
+ const many=async query=>Array.from({length:query==='鏖战'?4:3},(_,i)=>({
+  id:String(i+(query==='鏖战'?10:20)),title:'【'+query+'】服饰',
+ }));
+ await assert.rejects(resolveProducts('鏖战，可可西里.mp4',many),/6 个/);
+ await assert.rejects(resolveProducts('鏖战 可可西里.mp4',async()=>{throw Error('搜索未确认');}),/搜索未确认/);
+});
+
 test('folder scan is read only, handles unnumbered names and excludes marked files',async()=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'tb-scan-'));
  try{
@@ -126,4 +181,18 @@ test('all matched products survive model generation and cannot be replaced by mo
  const choice={file:'地下拳手 4 亿棠.mp4',caption:'日常夹克穿搭',product_id:'123',topic_id:'9',topic_title:'穿搭',products:[{id:'123',title:'错误标题'}]};
  const result=await generateChoices({items:[{file:choice.file,product_id:'123',product_name:products[0].title,products}],topics:[{id:'9',title:'穿搭'}],date:'2026-11-13',key:'fixture',fetchImpl:async()=>({ok:true,json:async()=>({choices:[{message:{content:JSON.stringify([choice])}}]})})});
  assert.deepEqual(result[0].products,products);
+});
+
+test('one generated caption retains the two verified searches for product selection',async()=>{
+ const file='鏖战 可可西里.mp4';
+ const products=[{id:'11',title:'【鏖战】夹克',query:'鏖战'},{id:'21',title:'【可可西里】裤子',query:'可可西里'}];
+ const item={file,product_id:'11',product_name:products[0].title,query:'鏖战',products};
+ const answer={file,caption:'周末出门的夹克和长裤搭配',product_id:'11',topic_id:'9',topic_title:'穿搭',query:'错误搜索词'};
+ const choices=await generateChoices({
+  items:[item],topics:[{id:'9',title:'穿搭'}],date:'2026-12-26',key:'fixture',
+  fetchImpl:async()=>({ok:true,json:async()=>({choices:[{message:{content:JSON.stringify([answer])}}]})}),
+ });
+ assert.equal(choices.length,1);
+ assert.equal(choices[0].query,'鏖战');
+ assert.deepEqual(choices[0].products,products);
 });

@@ -1,4 +1,4 @@
-const {productQuery,productSearchQueries,matchProducts}=require('./catalog');
+const {productQuery,resolveProducts}=require('./catalog');
 const URL='https://qn.taobao.com/home.htm/guanghe-creator/creation-tool/batch-publish';
 const CONTROL_TIMEOUT=5000;
 function errorMessage(error){
@@ -114,8 +114,11 @@ async function searchProduct(f,item){
   await trigger.dispatchEvent('click',{}, {timeout:CONTROL_TIMEOUT});
   await search.waitFor({state:'visible',timeout:CONTROL_TIMEOUT});
  }catch(cause){throw Error('未能打开淘宝的关联商品窗口',{cause});}
- const query=item.query||productQuery(item.file);
- await search.fill(query);
+ return searchInDialog(f,item.query||productQuery(item.file));
+}
+async function searchInDialog(f,query){
+ const dialog=productDialog(f);
+ await dialog.getByRole('searchbox',{name:'搜索'}).fill(query);
  return searchProductResults(f,query,()=>dialog.getByRole('button',{name:'搜索',exact:true}).click({timeout:CONTROL_TIMEOUT}));
 }
 async function collectProducts(page,items,progress=()=>{}){
@@ -123,20 +126,12 @@ async function collectProducts(page,items,progress=()=>{}){
  for(const [index,item] of items.entries()){
   progress(`匹配商品 ${index+1}/${items.length}：${item.file}`);
   try{
-   const queries=productSearchQueries(item.file);
-   const expected=productQuery(item.file);
-   let selected,query;
-   const attempts=[];
-   for(query of queries){
+   const selected=await resolveProducts(item.file,async query=>{
     const candidates=await searchProduct(f,{...item,query});
-    const matches=matchProducts(candidates,expected);
-    attempts.push(`“${query}”返回 ${candidates.length} 个候选`);
     await cancelEditorDialog(productDialog(f));
-    if(matches.length>6)throw Error('同名商品超过淘宝单视频 6 个上限；'+attempts.join('；'));
-    if(matches.length){selected=matches;break;}
-   }
-   if(!selected)throw Error('商品匹配失败；'+attempts.join('；'));
-   out.push({...item,query,product_id:selected[0].id,product_name:selected[0].title,products:selected});
+    return candidates;
+   });
+   out.push({...item,query:selected[0].query,product_id:selected[0].id,product_name:selected[0].title,products:selected});
   }catch(error){
    await cancelEditorDialog(productDialog(f)).catch(()=>{});
    const removed=await removeVideoFromBatch(f,item.file);
@@ -199,4 +194,4 @@ async function upload(page,rows,progress=()=>{}){
  }
  return withFailures(success,failures);
 }
-module.exports={URL,frame,errorMessage,closeHint,selectVideo,productDialog,searchProduct,searchProductResults,collectProducts,fetchTopics,upload,inspectMedia,removeVideoFromBatch,cancelEditorDialog,disableAiOptimization,assertAiOptimizationOff};
+module.exports={URL,frame,errorMessage,closeHint,selectVideo,productDialog,searchProduct,searchInDialog,searchProductResults,collectProducts,fetchTopics,upload,inspectMedia,removeVideoFromBatch,cancelEditorDialog,disableAiOptimization,assertAiOptimizationOff};

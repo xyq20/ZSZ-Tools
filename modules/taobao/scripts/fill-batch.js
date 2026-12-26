@@ -1,8 +1,55 @@
 const {
- searchProduct,productDialog,removeVideoFromBatch,closeHint,cancelEditorDialog,
+ searchProduct,searchInDialog,productDialog,removeVideoFromBatch,closeHint,cancelEditorDialog,
  disableAiOptimization,errorMessage,
 } = require('./platform');
 const { validateChoices } = require('./validate-choices');
+
+async function selectProducts(f,item,products){
+ const dialog=productDialog(f);
+ const groups=new Map();
+ for(const product of products){
+  const query=product.query||item.query;
+  if(!groups.has(query))groups.set(query,[]);
+  groups.get(query).push(product);
+ }
+ // Keep the same picker open so Qianniu retains selections from earlier searches.
+ let first=true;
+ for(const [query,group] of groups){
+  const candidates=first?await searchProduct(f,{...item,query}):await searchInDialog(f,query);
+  first=false;
+  const candidateIds=new Set(candidates.map(product=>product.id));
+  if(group.some(product=>!candidateIds.has(String(product.id))))throw Error('本次商品搜索结果已变化，请重新匹配');
+  for(const product of group){
+   const link=dialog.locator('a[href*="item.taobao.com"]').and(dialog.locator(
+    'a[href$="?id='+product.id+'"], a[href*="?id='+product.id+'&"], a[href$="&id='+product.id+'"], a[href*="&id='+product.id+'&"]'
+   )).first();
+   await link.waitFor();
+   const row=link.locator('xpath=ancestor::*[.//input[@type="checkbox"]][1]');
+   const checkbox=row.locator('input[type=checkbox]');
+   if(await checkbox.count()!==1)throw Error('无法定位商品勾选框：'+product.id);
+   if(await checkbox.getAttribute('aria-checked')!=='true')await checkbox.click();
+   await row.locator('input[type=checkbox][aria-checked=true]').waitFor();
+  }
+ }
+ // Across searches only the last result set has visible checkboxes. The editor
+ // stores every confirmed product on the video and exposes its ID on the card.
+ if(groups.size===1&&await dialog.locator('input[type=checkbox][aria-checked=true]').count()!==products.length)
+  throw Error('勾选商品数量不一致');
+ const confirm=dialog.getByRole('button',{name:'确定',exact:true});
+ if(!await confirm.isEnabled())throw Error('商品确认按钮不可用');
+ await confirm.dispatchEvent('click');
+ await confirm.waitFor({state:'hidden',timeout:5000});
+ if(groups.size>1){
+  try{
+   await f.waitForFunction(expected=>{
+    const cards=document.querySelectorAll('[class*="publish-content__item-v2--list-item"][data-id]');
+    const ids=Array.from(cards,card=>card.getAttribute('data-id')).sort();
+    return ids.length===expected.length&&ids.every((id,index)=>id===expected[index]);
+   },products.map(product=>String(product.id)).sort(),{timeout:5000});
+  }catch(cause){throw Error('两款商品未完整关联，请核对千牛商品列表',{cause});}
+ }
+}
+
 async function fillBatch(page, choices) {
  validateChoices(choices);
  const f=page.frames().find(f=>f.url().includes('qianniu-batch-video'));
@@ -11,27 +58,8 @@ async function fillBatch(page, choices) {
  const results=[],successChoices=[],failures=[];
  for(const item of choices){
   try{
-   const candidates=await searchProduct(f,item);
-   const dialog=productDialog(f);
    const products=item.products||[{id:item.product_id,title:item.product_name}];
-   const candidateIds=new Set(candidates.map(product=>product.id));
-   if(products.some(product=>!candidateIds.has(String(product.id))))throw Error('本次商品搜索结果已变化，请重新匹配');
-   for(const product of products){
-    const link=dialog.locator('a[href*="item.taobao.com"]').and(dialog.locator(
-     'a[href$="?id='+product.id+'"], a[href*="?id='+product.id+'&"], a[href$="&id='+product.id+'"], a[href*="&id='+product.id+'&"]'
-    )).first();
-    await link.waitFor();
-    const row=link.locator('xpath=ancestor::*[.//input[@type="checkbox"]][1]');
-    const checkbox=row.locator('input[type=checkbox]');
-    if(await checkbox.count()!==1)throw Error('无法定位商品勾选框：'+product.id);
-    if(await checkbox.getAttribute('aria-checked')!=='true')await checkbox.click();
-    await row.locator('input[type=checkbox][aria-checked=true]').waitFor();
-   }
-   if(await dialog.locator('input[type=checkbox][aria-checked=true]').count()!==products.length)throw Error('勾选商品数量不一致');
-   const confirmProducts=dialog.getByRole('button',{name:'确定',exact:true});
-   if(!await confirmProducts.isEnabled())throw Error('商品确认按钮不可用');
-   await confirmProducts.dispatchEvent('click');
-   await confirmProducts.waitFor({state:'hidden',timeout:5000});
+   await selectProducts(f,item,products);
    await f.getByPlaceholder('加个标题让内容更吸引人').fill(item.caption);
    await f.getByRole('radio',{name:'内容无需标注',exact:true}).click();
    await f.locator('.rich-text-content').click();await page.keyboard.press(process.platform==='darwin'?'Meta+A':'Control+A');await page.keyboard.press('Backspace');

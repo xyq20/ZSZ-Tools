@@ -1,6 +1,9 @@
 {
   "root": "/Volumes/共享文件/谭/主图视频和内容/淘宝内容视频/要传",
   "week_scope": "当月周次，不是全年周次",
+  "style_aliases": {
+    "可可西里": "可可西里-盗猎"
+  },
   "current_test": {
     "month": "10月份",
     "week": "第四周",

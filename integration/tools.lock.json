@@ -68,12 +68,12 @@
     },
     "taobao": {
       "source": "../../../Documents/ChatGPT/淘宝素材上传（谭）",
-      "commit": "e1a2ddb6c42443bf771433825de92a39708d8c40",
+      "commit": "5205800f39e919bf53c1828d52866d883d3c2850",
       "dirty": false,
       "files": {
         "scripts/fill-batch.js": {
           "target": "modules/taobao/scripts/fill-batch.js",
-          "sha256": "4c16420f956407dc740f2b66267dcb69f5afddb1d5be28dfa70327da34262ecb"
+          "sha256": "95f09f1b687684b1a78c8e0917fca627d7c0ff9302718e09e56d73e863657d5a"
         },
         "scripts/finalize-batch.js": {
           "target": "modules/taobao/scripts/finalize-batch.js",
@@ -89,7 +89,7 @@
         },
         "source-rules.json": {
           "target": "modules/taobao/source-rules.json",
-          "sha256": "a3e67f015d0f982a39d67fb4057002b5055c1200c2049ecc8af431cf9b8ce947"
+          "sha256": "861d2f183934a3ccd168d2b31201c32f768e663a19fce4bf8b9dd3a92764239c"
         },
         "model-config.json": {
           "target": "modules/taobao/model-config.json",
@@ -97,11 +97,11 @@
         },
         "scripts/catalog.js": {
           "target": "modules/taobao/scripts/catalog.js",
-          "sha256": "a96ac66386746394389eed84d56dac6127062a74da9338cbede498ccad4afee2"
+          "sha256": "600e05519c6989f50fd682016fce82b4692d6abfedd545873f76880edab5543f"
         },
         "scripts/model.js": {
           "target": "modules/taobao/scripts/model.js",
-          "sha256": "86d63e87865986bbff48fce0709cb2965d1c240e326edb440517a56b217ea885"
+          "sha256": "5ac4fd210b41aa38a1efe25ce5b40ed715cd6c77dfa783255b1261c23e9f9213"
         },
         "scripts/state.js": {
           "target": "modules/taobao/scripts/state.js",
@@ -109,7 +109,7 @@
         },
         "scripts/platform.js": {
           "target": "modules/taobao/scripts/platform.js",
-          "sha256": "69324982f4d3dfb86d192e20905362bd57c33877585ea844aa0563184464ef41"
+          "sha256": "5c830d6e179b8811105d804fd12b26bad48b858f45818d329a63281bfc549dbb"
         },
         "scripts/publication-result.js": {
           "target": "modules/taobao/scripts/publication-result.js",
@@ -125,7 +125,7 @@
         },
         "test/workflow.test.js": {
           "target": "test/taobao-core.test.cjs",
-          "sha256": "850fa276b174c3927414603c82470ebb2d1e8b67744b740c81533a3c7b7af5ee"
+          "sha256": "863ff79c62ad50ca96d561ccd54f70417f3f3db4cc8410be0eb63df43f68077d"
         },
         "test/validate-choices.test.js": {
           "target": "test/taobao-validation.test.cjs",
