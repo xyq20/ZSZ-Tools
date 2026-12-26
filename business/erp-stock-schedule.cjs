@@ -5,9 +5,10 @@ const STATES = ['pending', 'running', 'stopping', 'review', 'cancelled', 'comple
 const READ_RETRY_MINUTES = [1, 3, 5];
 const RETRY_MS = 5 * 60_000;
 const MAX_RETRIES = 5;
+const LINK_SKIPPED = '确认框超时，未提交，本轮跳过';
 const SKIPPED = `重试 ${MAX_RETRIES} 次仍未受理，本轮跳过`;
 // Saved rounds keep the wording of the limit they were skipped under.
-const isSkipped = status => /^重试.+次仍未受理，本轮跳过$/.test(status);
+const isSkipped = status => status === LINK_SKIPPED || /^重试.+次仍未受理，本轮跳过$/.test(status);
 const busyMessage = attempt => `快麦任务忙，5 分钟后重试当前规则（第 ${attempt}/${MAX_RETRIES} 次）。`;
 const validTime = value => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime());
 const validRound = value => Number.isSafeInteger(value?.number) && value.number >= 1 && validTime(value.startedAt);
@@ -132,6 +133,16 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       return i === index ? row : {number:rule.number, status:'未处理'};
     });
     const next = {...active, results, resultRound:{...round, finishedAt}, retry:0};
+    if (result.linkTimeout === true) {
+      // Only the pre-confirmation path may mark a rule as safe to skip.
+      if (result.complete !== false || result.retry || result.task || row.status !== '未提交' ||
+          !Array.isArray(row.linkIssues) || row.linkIssues.length !== 2) {
+        throw Error('无法确认本条是否已提交，请到快麦核对。');
+      }
+      if (stopping) return {...next,state:'cancelled',message:'本条未提交，已停止上传。'};
+      results[index] = {...row,status:LINK_SKIPPED};
+      return advance(next,finishedAt);
+    }
     if (result.retry) {
       const retry = result.retry;
       if (result.complete || retry.code !== '20030013' ||

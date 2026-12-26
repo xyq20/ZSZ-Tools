@@ -504,3 +504,18 @@ test('scheduled read retries keep their timing and last percent separate from up
  assert.equal(trace.accepted,true);
  assert.equal(trace.percent,50);
 });
+
+test('click recovery keeps only controlled reasons and distinguishes a timeout from ERP capacity',()=>{
+ const {stockRunEvidence}=require('../business/diagnostics.cjs');
+ const before={index:0,rules:[{number:6}],byProgress:false,minutes:10};
+ const after={...before,state:'pending',round:{number:7},resultRound:{number:7},
+  results:[{number:6,status:'确认框超时，未提交，本轮跳过',linkIssues:['加载遮罩','按钮禁用']}]};
+ const trace=stockRunEvidence(before,after);
+ assert.equal(trace.outcome,'linkSkipped');
+ assert.deepEqual(trace.linkIssues,['加载遮罩','按钮禁用']);
+ assert.notEqual(trace.accepted,true);
+ after.results[0]={number:6,status:'快麦已受理',linkIssues:['点击响应超时，确认框已出现','PRIVATE']};
+ const recovered=stockRunEvidence(before,after);
+ assert.equal(recovered.outcome,'accepted');
+ assert.deepEqual(recovered.linkIssues,['点击响应超时，确认框已出现']);
+});

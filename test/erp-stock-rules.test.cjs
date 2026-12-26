@@ -240,3 +240,13 @@ test('login pause requires verified catalog and confirmation, resume watches ori
  assert.equal((await tool.runScheduled()).state,'completed');
  assert.deepEqual(jobs,['list','upload','watch','list','list','watch']);
 });
+
+test('single skipped rule is not reported as accepted',async t=>{
+ const {tool}=await queueFixture(t,([number])=>({complete:false,linkTimeout:true,
+  rows:[{number,status:'未提交',linkIssues:['其他元素遮挡','按钮禁用']}]}));
+ const result=await tool.upload([2],'progress');
+ assert.equal(result.schedule.state,'completed');
+ assert.match(result.schedule.message,/跳过 1 条/);
+ assert.notEqual(result.complete,true);
+ assert.equal(tool.scheduleDue(),false);
+});

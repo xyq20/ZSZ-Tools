@@ -73,7 +73,8 @@ def run(job, *, background):
         verify_approval(account, rules, page.url, job["session"], job["fingerprint"])
         selected = select_rules(rules, job["numbers"])
         return run_batch(panel, selected, last_page, columns, action == "preview", announce,
-                         expected_session=session, on_row=report_row, track=action == "upload" and job.get("track") is True)
+                         expected_session=session, expected_catalog=catalog_fingerprint(rules, page.url),
+                         on_row=report_row, track=action == "upload" and job.get("track") is True)
 
 
 if __name__ == "__main__":

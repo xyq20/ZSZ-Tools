@@ -295,11 +295,12 @@ function setupDiagnostics({tools,request,toast}) {
   function eventText(row,details=false) {
     const trace=row.stock;
     const outcome={recheck:'等待重查原任务',retry:'快麦忙，等待重试',accepted:'快麦已受理',watching:'已受理，跟进中',advanced:'已达到继续条件',
-      skipped:'快麦忙，本轮跳过',review:'暂停待核对',cancelled:'已停止'}[trace?.outcome];
+      linkSkipped:'确认框超时，未提交，本轮跳过',skipped:'快麦忙，本轮跳过',review:'暂停待核对',cancelled:'已停止'}[trace?.outcome];
     const phase={submit:'提交',bind:'关联任务',watch:'跟进进度'}[trace?.phase];
     const line=[format(row.at),outcome||(row.ok?'已返回':'失败'),row.action,Number.isFinite(row.ms)&&row.ms+' ms',
       trace?.round&&'第 '+trace.round+' 轮',trace?.position&&'队列 '+trace.position+'/'+trace.total,
       trace?.number&&'规则 #'+trace.number,phase,trace?.byProgress?'80% 模式':trace?.minutes&&trace.minutes+' 分钟间隔',
+      trace?.linkIssues?.length&&'打开确认框 '+trace.linkIssues.join(' → '),
       trace?.readRetry&&'进度重查 '+trace.readRetry,trace?.retry&&'重试 '+trace.retry,trace?.percent!=null&&trace.percent+'%',trace?.nextAt&&'下次 '+format(trace.nextAt),
       trace?.accepted&&['review','cancelled','recheck'].includes(trace.outcome)&&'快麦已受理',row.code&&'错误码 '+row.code].filter(Boolean);
     if(!details) return line.join(' · ');

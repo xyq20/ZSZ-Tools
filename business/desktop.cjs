@@ -63,10 +63,13 @@ function setupBusiness(win,app){
    try{
     if(updateLocked)throw Error('正在准备重启更新，请稍候');
     const data=await requestContext.run(task,()=>fn(...args));
+    const stock=action==='erp-stock-rules-upload' && data?.schedule
+      ? stockRunEvidence({...data.schedule,index:0,percent:undefined},data.schedule) : null;
+    const linkSkipped=stock?.outcome==='linkSkipped';
     const incompleteStockBatch=tool==='erp-stock-rules'&&
-      ((data?.complete===false&&!data.cancelled)||data?.schedule?.state==='review');
+      ((data?.complete===false&&!data.cancelled)||data?.schedule?.state==='review'||linkSkipped);
     activity.record({action,tool,ok:!incompleteStockBatch,ms:Date.now()-started,
-     erpPage:task.erpPage,
+     erpPage:task.erpPage,stock,code:linkSkipped?'LINK_TIMEOUT':undefined,
      ...(incompleteStockBatch&&{step:task.step,error:data.error||data.schedule?.message||'库存规则批次未完成。'})});
     return {ok:true,data};
    }catch(error){
@@ -153,13 +156,14 @@ function setupBusiness(win,app){
   const tracking=before?.percent!=null;
   void requestContext.run(task,()=>tracking ? erpStockRules.runScheduled() : exclusive(erpStockRules.runScheduled)).then(status=>{
    if(!status)return;
-   const ok=status.state!=='review' && !status.readRetry;
    const stock=stockRunEvidence(before,status);
+   const linkSkipped=stock?.outcome==='linkSkipped';
+   const ok=status.state!=='review' && !status.readRetry && !linkSkipped;
    const busyResponse=['retry','skipped'].includes(stock?.outcome);
    let reason=status.message||'';
    for(const rule of before?.rules||[])if(rule.name)reason=reason.replaceAll(rule.name,'[规则]');
    activity.record({...task,stock,ok,step:undefined,ms:Date.now()-started,
-    code:busyResponse?'20030013':undefined,error:ok?undefined:reason});
+    code:linkSkipped?'LINK_TIMEOUT':busyResponse?'20030013':undefined,error:ok?undefined:reason});
   }).catch(error=>{
    activity.record({...task,stock:stockRunEvidence(before,erpStockRules.scheduleStatus()),
     ok:false,ms:Date.now()-started,code:error.code,stack:error.stack,error:error.message});

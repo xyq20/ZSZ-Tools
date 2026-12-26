@@ -526,7 +526,9 @@ function renderErpSchedule(schedule){
   const paused=schedule.state==='review'&&schedule.percent!=null?'最后进度 '+schedule.percent+'%':'';
   const resumeHint=schedule.canResume?'请先读取规则，再点击「继续跟进原任务」。':'';
   status.textContent=[gap,tracking?'任务中心 '+schedule.percent+'%':label,round,current,paused,next,schedule.message,resumeHint].filter(Boolean).join(' · ');
-  const results=new Map((schedule.results||[]).map(row=>[row.number,row.status]));
+  const results=new Map((schedule.results||[]).map(row=>[row.number,
+    row.status==='确认框超时，未提交，本轮跳过' && row.linkIssues?.length
+      ? row.status+'（'+row.linkIssues.join(' → ')+'）' : row.status]));
   const summary=erpRuleField('details').querySelector('summary');
   summary.textContent=schedule.resultRound?'第 '+schedule.resultRound.number+' 轮受理记录（北京时间 '+clock.format(schedule.resultRound.finishedAt)+'）':
    results.size?'旧版保存的结果（未记录轮次和时间）':'查看任务规则';

@@ -471,7 +471,39 @@ def go_to_page(panel, current, target):
     return current
 
 
-def rule_dialog(panel, rule, columns):
+LINK_TIMEOUT_MS = 15_000
+DIALOG_TIMEOUT_MS = 5_000
+
+
+class LinkTimeout(RuntimeError):
+    """The upload confirmation was never reached."""
+
+
+class UnexpectedUpload(RuntimeError):
+    """An upload request was observed before confirmation."""
+
+
+def link_obstacle(action, error):
+    # Retain categories only. Playwright call logs can include customer data and HTML.
+    text = str(error)
+    for marker, label in (("intercepts pointer events", "其他元素遮挡"),
+                          ("not stable", "按钮位置不稳定"),
+                          ("detached", "表格刷新"),
+                          ("not attached", "表格刷新"),
+                          ("not visible", "按钮不可见"),
+                          ("not enabled", "按钮禁用")):
+        if marker in text:
+            if label == "其他元素遮挡" and "el-loading-mask" in text:
+                return "加载遮罩"
+            return label
+    if not action.count():
+        return "未找到上传链接"
+    if action.evaluate("a => a.matches('.is-disabled, [disabled], [aria-disabled=true]')", timeout=1000):
+        return "按钮禁用"
+    return "点击响应超时"
+
+
+def rule_dialog(panel, rule, columns, issues=None):
     page = panel.page
     row = panel.locator(".el-table__body-wrapper tr.el-table__row:visible")
     for label, value in (("规则名称", rule.name), ("优先级", rule.priority), ("创建时间", rule.created_at)):
@@ -480,15 +512,63 @@ def rule_dialog(panel, rule, columns):
     expect(row).to_have_count(1, timeout=4000)
     manual = row.locator(f'td:nth-child({columns["手动上传状态"]})')
     expect(manual).to_have_text("启用", timeout=2000)
-    action = row.locator(f'td:nth-child({columns["操作"]}) a.el-link:not(.is-disabled)')
-    action.filter(has_text=re.compile(r"^\s*上传库存\s*$")).click(timeout=4000)
-
+    action = row.locator(f'td:nth-child({columns["操作"]}) a.el-link').filter(
+        has_text=re.compile(r"^\s*上传库存\s*$"))
     dialog = page.get_by_role("dialog", name="确认", exact=True)
-    expect(dialog).to_be_visible(timeout=5000)
-    message = dialog.locator(".el-message-box__message")
+    if dialog.count():
+        raise RuntimeError("页面已有确认框，无法判断所属规则，已停止。")
+    issue = None
+    try:
+        action.and_(page.locator("a:not(.is-disabled)")).click(timeout=LINK_TIMEOUT_MS)
+    except TimeoutError as exc:
+        issue = "点击响应超时" if dialog.count() else link_obstacle(action, exc)
+    # The click handler can have run even when Playwright timed out. Wait for
+    # its dialog before deciding whether a clean reload is appropriate.
+    try:
+        dialog.wait_for(state="visible", timeout=DIALOG_TIMEOUT_MS)
+    except TimeoutError:
+        raise LinkTimeout(issue or "确认框未出现") from None
+    if issue and issues is not None:
+        issues.append(issue + "，确认框已出现")
     name_pattern = r"\s+".join(re.escape(part) for part in rule.name.split())
-    expect(message).to_have_text(re.compile(rf"^\s*确认按照规则\s+{name_pattern}\s+上传库存[？?]\s*$"))
-    return dialog
+    pattern = re.compile(rf"^\s*确认按照规则\s+{name_pattern}\s+上传库存[？?]\s*$")
+    message = page.locator(".el-message-box__message").filter(has_text=pattern)
+    checked = dialog.filter(has=message)
+    try:
+        checked.wait_for(state="visible", timeout=2000)
+    except TimeoutError:
+        raise RuntimeError("确认框内容与所选规则不符，已停止。") from None
+    return checked
+
+
+def open_rule(panel, rule, columns, number, session, fingerprint, announce, issues, check_request):
+    for attempt in range(2):
+        check_request()
+        try:
+            return panel, columns, rule_dialog(panel, rule, columns, issues)
+        except LinkTimeout as exc:
+            issues.append(str(exc))
+            page = panel.page
+            check_request()
+            if not is_rules_page(page.url):
+                raise RuntimeError(f"打开上传确认框失败（{exc}），已离开规则页。请核对登录。") from None
+            if not session or not fingerprint:
+                raise RuntimeError(f"打开上传确认框失败（{exc}），缺少可复核的账号或清单。") from None
+            if page.get_by_role("dialog", name="确认", exact=True).count():
+                raise RuntimeError("确认框延迟出现，请核对后再操作。") from None
+            if attempt:
+                if session_fingerprint(page) != session:
+                    raise RuntimeError("快麦登录账号已变化，请重新读取规则。") from None
+                check_request()
+                raise
+            announce(f"规则 #{number} 打开确认框超时（{exc}），正在刷新并核对原规则。")
+            panel = reach_rules_page(page, announce, allow_login=False)
+            rules, columns, last = collect_rules(panel)
+            if session_fingerprint(page) != session:
+                raise RuntimeError("刷新后快麦登录账号已变化，已停止。")
+            if catalog_fingerprint(rules, page.url) != fingerprint or select_rules(rules, [number])[0][1] != rule:
+                raise RuntimeError("刷新后快麦规则清单已变化，已停止。")
+            go_to_page(panel, last, rule.page_number)
 
 
 def select_rules(rules, numbers):
@@ -779,7 +859,7 @@ def remaining_rows(selected, start):
     return [{"number": number, "status": "未处理"} for number, _ in selected[start:]]
 
 
-def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, on_row=None, track=False):
+def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, expected_catalog=None, on_row=None, track=False):
     page = panel.page
     success = page.locator(".el-message--success:visible").get_by_text("操作成功", exact=True)
     capacity_alert = page.get_by_role("dialog").filter(
@@ -792,6 +872,8 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
 
     def record(number, rule, status):
         row = {"number": number, "status": status}
+        if issues:
+            row["linkIssues"] = issues.copy()
         results.append(row)
         message = f"{number:2}. {rule.description} · {status}"
         if on_row is None:
@@ -802,12 +884,27 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
     for index, (number, rule) in enumerate(selected):
         announce(f"正在处理 {index + 1}/{len(selected)} · {rule.description}")
         confirmation_started = False
+        issues = []
+        request_seen = False
+
+        def observe(request):
+            nonlocal request_seen
+            if urlsplit(request.url).path == UPLOAD_REQUEST:
+                request_seen = True
+
+        def check_request():
+            if request_seen:
+                raise UnexpectedUpload("确认前检测到库存上传请求，结果待核实，请到快麦核对。")
+
+        page.on("request", observe)
         try:
             expect(success).to_have_count(0, timeout=8000)
             current_page = go_to_page(panel, current_page, rule.page_number)
-            dialog = rule_dialog(panel, rule, columns)
+            panel, columns, dialog = open_rule(panel, rule, columns, number, expected_session,
+                                               expected_catalog, announce, issues, check_request)
             if expected_session is not None and session_fingerprint(page) != expected_session:
                 raise RuntimeError("快麦登录账号已变化，请重新读取规则。")
+            check_request()
             if preview:
                 dialog.get_by_role("button", name="取消", exact=True).click()
                 expect(dialog).to_be_hidden()
@@ -817,11 +914,15 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
                     before = task_snapshot(page)
                     if account_fingerprint(before["account"]) != expected_session:
                         raise RuntimeError("提交前快麦账号已变化。")
+                check_request()
                 confirmation_started = True
                 if not confirm_upload(page, dialog, success, capacity_alert):
+                    busy_row = {"number": number, "status": "等待重试"}
+                    if issues:
+                        busy_row["linkIssues"] = issues.copy()
                     return {
                         "complete": False,
-                        "rows": [*results, {"number": number, "status": "等待重试"}, *remaining_rows(selected, index + 1)],
+                        "rows": [*results, busy_row, *remaining_rows(selected, index + 1)],
                         "retry": {"code": UPLOAD_LIMIT_CODE, "number": number},
                     }
                 status = "快麦已受理"
@@ -833,11 +934,19 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
                     return {"complete": False, "rows": results,
                             "error": "已受理，进度待核实。" + str(exc).splitlines()[0]}
         except (Error, AssertionError, RuntimeError, KeyboardInterrupt) as exc:
-            status = "结果待核实" if confirmation_started else "未提交"
+            uncertain = confirmation_started or request_seen
+            status = "结果待核实" if uncertain else "未提交"
             record(number, rule, status)
             results.extend(remaining_rows(selected, index + 1))
+            if isinstance(exc, LinkTimeout) and not uncertain:
+                return {"complete": False, "rows": results, "linkTimeout": True,
+                        "error": "刷新后仍无法打开上传确认框，未提交（" + " → ".join(issues) + "）。"}
+            if uncertain and isinstance(exc, TimeoutError):
+                return {"complete": False, "rows": results, "error": "确认或受理回执超时，结果待核实，请到快麦核对。"}
             detail = str(exc).splitlines() or ["操作中断"]
             return {"complete": False, "rows": results, "error": detail[0]}
+        finally:
+            page.remove_listener("request", observe)
     return {"complete": True, "rows": results, **({"task": task} if task else {})}
 
 
@@ -890,9 +999,12 @@ def main():
                 current = selected if preview else [selected[index]]
                 started = time.monotonic()
                 result = run_batch(panel, current, last_page, columns, preview,
-                                   expected_session=approved_session)
+                                   expected_session=approved_session, expected_catalog=approved_catalog)
                 retry = result.get("retry")
-                if preview or (not retry and not result["complete"]):
+                if not preview and result.get("linkTimeout"):
+                    skipped = True
+                    print(result["error"] + "本轮跳过。", flush=True)
+                elif preview or (not retry and not result["complete"]):
                     break
                 if retry and retries < MAX_RETRIES:
                     retries += 1

@@ -446,3 +446,49 @@ test('0.4.99 interrupted read can be resumed explicitly but a terminal failure c
  await writeFile(file,JSON.stringify({...record,message:'库存任务已终止、失败或状态异常'}));
  assert.throws(()=>createErpStockSchedule(options).resume('catalog','account'),/没有可以继续/);
 });
+
+test('unsubmitted link timeout skips only this rule and respects both strategies across restart',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-link-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const queue=[18,5,24,6,1].map(number=>({...rules[0],number}));
+  for(const strategy of [10,'progress']){
+    let clock=start;
+    const jobs=[];
+    const options={file:path.join(root,String(strategy)+'.json'),notify:()=>{},now:()=>clock,
+      execute:async({numbers:[number]})=>{
+        jobs.push(number);
+        if(number===6)return {complete:false,linkTimeout:true,
+          rows:[{number,status:'未提交',linkIssues:['加载遮罩','按钮禁用']}]};
+        return {complete:true,rows:[{number,status:'快麦已受理'}],
+          task:{id:number,opTime:clock,host:'erp1.superboss.cc',percent:85}};
+      }};
+    let s=createErpStockSchedule(options);
+    s.schedule(strategy,queue,'catalog','account');
+    for(let i=0;i<4;i++){
+      clock=s.status().nextAt;
+      await s.runDue();
+    }
+    const state=s.status();
+    assert.equal(state.index,4);
+    assert.equal(state.retry,0);
+    assert.equal(state.nextAt,clock+(strategy===10?10*minute:0));
+    assert.equal(state.results[3].status,'确认框超时，未提交，本轮跳过');
+    assert.equal(state.results.filter(row=>row.status==='快麦已受理').length,3);
+    s=createErpStockSchedule(options);
+    clock=state.nextAt;
+    assert.equal((await s.runDue()).index,0);
+    assert.deepEqual(jobs,[18,5,24,6,1]);
+  }
+});
+
+test('missing evidence or uncertain submission never qualifies for link timeout skip',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'stock-stop-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  for(const row of [{status:'结果待核实',linkIssues:['加载遮罩','按钮禁用']},{status:'未提交'}]){
+    const s=createErpStockSchedule({file:path.join(root,'plan.json'),notify:()=>{},
+      execute:async()=>({complete:false,linkTimeout:true,rows:[{number:2,...row}]})});
+    s.schedule(10,rules,'catalog','account');
+    assert.equal((await s.runDue()).state,'review');
+    assert.equal(s.isDue(),false);
+  }
+});

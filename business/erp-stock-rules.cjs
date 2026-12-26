@@ -169,7 +169,9 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
       schedule.schedule(minutes,selected,catalog.fingerprint,catalog.session,'once');
       catalog = null;
       const state = await schedule.runDue();
-      if (state?.state === 'completed') return {complete:true,rows:state.results};
+      if (state?.state === 'completed' && state.results.every(row=>row.status==='快麦已受理')) {
+        return {complete:true,rows:state.results};
+      }
       return {schedule:state ?? schedule.status()};
     },
     async reveal() {
