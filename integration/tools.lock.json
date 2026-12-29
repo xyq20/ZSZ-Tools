@@ -182,7 +182,7 @@
     },
     "taobao-reminders": {
       "source": "../../../Documents/ChatGPT/淘宝7天提醒（谭）",
-      "commit": "b3b6a759314f2691a0f8068a60504aa7d94c415b",
+      "commit": "c89018c24b48445d3d8c3985d6a335ea935096bc",
       "dirty": false,
       "files": {
         "qianniu.py": {
@@ -191,7 +191,7 @@
         },
         "remind.py": {
           "target": "business/taobao-reminders-python/remind.py",
-          "sha256": "e8a133baaa5392e8e4def10de77f82a7ead635ce1ea1a628d211e7f892643bc4"
+          "sha256": "c99b2353b23c69b0e993ea0e71a000dc77afbff80a626e0d32187aecbf386be7"
         },
         "fill_traffic.py": {
           "target": "business/taobao-reminders-python/fill_traffic.py",
@@ -276,7 +276,7 @@
     },
     "taobao-soutu": {
       "source": "../../../Documents/ChatGPT/搜推素材（小林）",
-      "commit": "61d016911f34b5e630995c08a3374a98d3a7e742",
+      "commit": "153c0381a5479121794b9bed14314a55aec45aaa",
       "dirty": true,
       "files": {
         "src/browser.mjs": {
@@ -297,7 +297,7 @@
         },
         "src/workflow.mjs": {
           "target": "modules/taobao-soutu/workflow.mjs",
-          "sha256": "79967bbecb8cf0c6216f82541112c8ca6672b9973707a8b22a2aa44a34fbf6bf"
+          "sha256": "88aef6b3e71ba63410066d7f9cd0067d1506df5add0448ffdef9a1cfdb01b386"
         },
         "config.example.json": {
           "target": "modules/taobao-soutu/defaults.json",
@@ -326,12 +326,12 @@
     },
     "erp-stock-rules": {
       "source": "../../../Documents/ChatGPT/上传库存规则批量点击（谭）",
-      "commit": "0b3e92a6b4c9b94ae50268e4c7e49c06c5e8f1a9",
+      "commit": "8ac4cf100ddf000919504cf4137e24fd472be8e0",
       "dirty": false,
       "files": {
         "upload_rules.py": {
           "target": "business/erp-stock-rules-python/upload_rules.py",
-          "sha256": "2521da36b9c4d49fc695631f7eb4782659c5c0d40409171ba26117d439205e88"
+          "sha256": "6f2ea66007f17677044e150c71e884954569140954a4cd65f0c0a8e7b0b214aa"
         },
         "toolbox_bridge.py": {
           "target": "business/erp-stock-rules-python/bridge.py",

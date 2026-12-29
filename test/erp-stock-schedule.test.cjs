@@ -492,3 +492,55 @@ test('missing evidence or uncertain submission never qualifies for link timeout 
     assert.equal(s.isDue(),false);
   }
 });
+
+test('901 at 47% rechecks only the original accepted task once, even after restart',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'stock-901-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const file=path.join(root,'schedule.json');
+ const rejected={id:77,sessionRejected:true,loginRequired:'账号接口 · 业务码 901'};
+ let clock=start, reply=rejected;
+ const uploads=[], reads=[];
+ const options={file,notify:()=>{},now:()=>clock,execute:async job=>{
+  uploads.push(job.numbers);
+  return {complete:true,rows:[{number:2,status:'快麦已受理'}],
+   task:{id:77,opTime:start,host:'erp1.superboss.cc',percent:47}};
+ },watch:async job=>{reads.push(job);return reply;}};
+ let s=createErpStockSchedule(options);
+ s.schedule('progress',rules,'catalog','account');
+ await s.runDue();
+ const recheck=await s.runDue();
+ assert.equal(recheck.loginRecheck,true);
+ assert.equal(recheck.percent,47);
+ assert.equal(recheck.nextAt,start+minute);
+ s=createErpStockSchedule(options);
+ clock+=minute-1;
+ assert.equal(s.isDue(),false);
+ clock++;
+ reply={id:77,percent:47,host:'erp4.superboss.cc'};
+ const restored=await s.runDue();
+ assert.equal(restored.loginRecheck,undefined);
+ assert.equal(reads[1].restoreLogin,true);
+ assert.equal(reads[1].fingerprint,'catalog');
+ assert.equal(reads[1].task.id,77);
+ reply=rejected;
+ s=createErpStockSchedule(options);
+ const paused=await s.runDue();
+ assert.equal(paused.state,'review');
+ assert.equal(paused.canResume,true);
+ assert.equal(reads[2].task.host,'erp4.superboss.cc');
+ assert.equal(reads[2].restoreLogin,undefined);
+ s.resume('catalog','account');
+ reply={id:77,percent:100};
+ const advanced=await s.runDue();
+ assert.equal(advanced.index,0);
+ assert.equal(advanced.percent,undefined);
+ assert.deepEqual(uploads,[[2]]);
+ await s.runDue();
+ assert.equal(s.status().round.number,2);
+ reply=rejected;
+ assert.equal((await s.runDue()).loginRecheck,true);
+ s.cancel();
+ clock+=minute;
+ assert.equal(createErpStockSchedule(options).status().state,'cancelled');
+ assert.deepEqual(uploads,[[2],[2]]);
+});

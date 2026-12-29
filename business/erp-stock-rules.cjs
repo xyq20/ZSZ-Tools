@@ -75,7 +75,7 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
   async function execute(job, onProgress = data => progress(data.message)) {
     const hasExisting = await fs.stat(existing).then(entry => entry.isDirectory(), () => false);
     const profile = hasExisting ? existing : path.join(root, 'chrome');
-    const cookies = job.action==='watch' ? [] : await getCookies().then(chromeCookies, () => []);
+    const cookies = job.action==='watch' && !job.restoreLogin ? [] : await getCookies().then(chromeCookies, () => []);
     return runner(paths, {...job, profile, cookies}, data => {
       if (data.erpPage) onPage(data.erpPage);
       if (job.action === 'watch' || typeof data.message === 'string') onProgress(data);
@@ -116,6 +116,8 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
 
   return {
     async list() {
+      // A cancelled watcher can still hold the profile while its Python process exits.
+      if (schedule.isChecking()) await schedule.waitForCancelledWatch();
       if (schedule.isChecking()) throw Error('请先停止当前任务监控。');
       catalog = null;
       catalog = await execute({action: 'list', output});

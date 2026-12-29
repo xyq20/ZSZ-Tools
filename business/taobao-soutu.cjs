@@ -24,6 +24,7 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
   let source;
   let groups = [];
   let ready;
+  let pendingReviewKey;
   let context;
   let material;
   let loginState;
@@ -139,6 +140,7 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
 
   async function plan(selection) {
     ready = null;
+    pendingReviewKey = null;
     if (!source || !Array.isArray(selection) || !selection.length || selection.length > groups.length) {
       throw Error('请勾选要处理的素材组。');
     }
@@ -162,10 +164,25 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
     const state = await core.readState(runtime);
     const resolved = [];
     const missing = [];
-    const matchedRow = ({ group, itemId, title, matchedBy, matchReason }) => {
-      const previous = state[core.productKey(group, itemId)];
+    const checked = [];
+    const recordMatch = match => {
+      const { group, itemId, title, matchedBy, matchReason } = match;
+      const key = core.productKey(group, itemId);
+      const previous = state[key];
+      if (previous?.status === 'pending') {
+        pendingReviewKey ??= key;
+        const row = {
+          key: group.key, pending: true, status: '发布结果待确认',
+          error: `商品 ID ${itemId}，本次跳过，请点「核对待确认记录」`,
+        };
+        missing.push(row);
+        return row;
+      }
+      resolved.push(match);
       const status = matchedBy === 'deepseek' ? '核对通过（DeepSeek）' : '核对通过';
-      return { key: group.key, itemId, title, matchReason, status: previous?.status === 'published' ? '已发布，跳过提交' : status };
+      const row = { key: group.key, itemId, title, matchReason, status: previous?.status === 'published' ? '已发布，跳过提交' : status };
+      checked.push(row);
+      return row;
     };
     const missingRow = (group, error) => ({ key: group.key, error: error.message, status: '待核对' });
     for (const [keyword, related] of Map.groupBy(jobs, job => job.group.keyword)) {
@@ -184,9 +201,8 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
             onStage: (message, stage) => report(`${label} · ${message}`, stage),
             onUnmatched: ({ group, error }) => unmatched.push(missingRow(group, error)),
           });
-          resolved.push(...matches);
           missing.push(...unmatched);
-          updates = [...matches.map(matchedRow), ...unmatched];
+          updates = [...matches.map(recordMatch), ...unmatched];
         } catch (error) {
           await page.checkAccess();
           updates = automatic.map(({ group }) => missingRow(group, error));
@@ -202,9 +218,7 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
           const { row } = await page.retry(() => page.findProductRow(job.itemId),
             (message, stage) => report(`${job.group.key} · ${message}`, stage));
           const title = (await row.innerText()).split(/商品\s*ID/i)[0].replace(/\s+/g, ' ').trim();
-          const match = { ...job, title };
-          resolved.push(match);
-          update = matchedRow(match);
+          update = recordMatch({ ...job, title });
         } catch (error) {
           await page.checkAccess();
           update = missingRow(job.group, error);
@@ -213,17 +227,22 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
         report(`${job.group.key} · 商品 ID 核对结束`, 'active', resolved.length, [update]);
       }
     }
-    const rows = [...resolved.map(matchedRow), ...missing];
-    const pending = Object.values(state).find(entry => entry.status === 'pending');
-    if (resolved.length && !pending) {
+    const rows = [...checked, ...missing];
+    const pending = pendingReviewKey ? state[pendingReviewKey] : null;
+    if (resolved.length) {
       const inputs = new Map(jobs.map(({ group, itemId }) => [group.key, itemId ?? '']));
       ready = { source, resolved, inputs };
     }
-    report(pending
-      ? `「${pending.group}」有待确认的发布记录，请点「核对待确认记录」`
-      : missing.length ? (resolved.length ? `可发布 ${resolved.length} 组，另有 ${missing.length} 组待核对`
-        : '本批暂无核对通过的组，请查看各组原因') : '请检查匹配结果，再确认发布',
-    pending ? 'pending' : missing.length ? 'partial' : 'done', resolved.length);
+    let message = '请检查匹配结果，再确认发布';
+    if (pending) {
+      message = `「${pending.group}」发布结果待确认，请点「核对待确认记录」`;
+      if (resolved.length) message = `可发布 ${resolved.length} 组，跳过 ${missing.length} 组。${message}`;
+    } else if (missing.length) {
+      message = resolved.length ? `可发布 ${resolved.length} 组，另有 ${missing.length} 组待核对`
+        : '本批暂无核对通过的组，请查看各组原因';
+    }
+    const stage = pending && !resolved.length ? 'pending' : missing.length ? 'partial' : 'done';
+    report(message, stage, resolved.length);
     return { rows, ready: Boolean(ready), pending: pending?.group || '', matched: resolved.length };
   }
 
@@ -310,7 +329,9 @@ function createTaobaoSoutuTool({ app, win, dialog, shell, safeStorage, progress,
     const unlock = await core.lockRuntime(runtime);
     try {
       const state = await core.readState(runtime);
-      const pending = Object.entries(state).find(([, entry]) => entry.status === 'pending');
+      const pending = pendingReviewKey && state[pendingReviewKey]?.status === 'pending'
+        ? [pendingReviewKey, state[pendingReviewKey]]
+        : Object.entries(state).find(([, entry]) => entry.status === 'pending');
       if (!pending) return { message: '当前没有待确认记录。' };
       const [key, entry] = pending;
       const page = await browser();

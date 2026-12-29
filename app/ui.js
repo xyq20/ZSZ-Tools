@@ -518,7 +518,7 @@ function renderErpSchedule(schedule){
    stopping:'即将停止',review:'请核对结果',completed:'已完成',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
   const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
    day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
-  const next=waiting&&schedule.readRetry?'下次重查（北京时间）'+clock.format(schedule.nextAt):
+  const next=waiting&&(schedule.loginRecheck||schedule.readRetry)?'下次重查（北京时间）'+clock.format(schedule.nextAt):
     waiting&&!tracking?'下次北京时间 '+clock.format(schedule.nextAt):'';
   const round=schedule.round&&schedule.mode!=='once'?'第 '+(schedule.round.number+(starting?1:0))+' 轮':'';
   const current=target&&(waiting||schedule.state==='running'||schedule.state==='review')?(waiting&&!tracking&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
@@ -940,6 +940,9 @@ function soutuSelectionStatus() {
     return { reason: '新增了未核对的款式或修改了商品 ID，请重新核对所选商品。' };
   }
   const matched = selection.filter(({ key }) => soutuReview.passed.has(key)).length;
+  if (!matched && selection.some(({ key }) => soutuReview.pending.has(key))) {
+    return { reason: '所选素材有发布结果待确认，请点「核对待确认记录」。' };
+  }
   if (!matched) return { reason: '所选款式中没有核对通过的分组。' };
   return { matched, total: selection.length };
 }
@@ -1087,6 +1090,7 @@ for (const action of ['login', 'choose', 'scan', 'plan', 'publish', 'history', '
         soutuReview = {
           inputs: new Map(selected.map(({ key, itemId }) => [key, itemId])),
           passed: new Set(result.rows.filter(row => row.itemId).map(row => row.key)),
+          pending: new Set(result.rows.filter(row => row.pending).map(row => row.key)),
         };
       } else {
         soutuPublishBlock = result.pending ? '有发布结果待确认，请先点「核对待确认记录」。'
@@ -1148,6 +1152,61 @@ for(const action of ['choose','plan','preview','offline','resume','apply','revea
   }
  }));
 }
+let pendingRevision=0;
+async function refreshReminderRows(note=''){
+ const revision=++pendingRevision;
+ const panel=reminderField('review'),list=reminderField('review-rows');
+ try{
+  const rows=await call('taobao-reminders-pending');
+  if(revision!==pendingRevision)return;
+  panel.hidden=rows.length===0 && !note;
+  reminderField('review-title').textContent=rows.length ? '飞书提醒待核实 · '+rows.length+' 条' : '暂无待核实提醒';
+  reminderField('review-note').hidden=rows.length===0;
+  reminderField('review-status').textContent=note;
+  list.replaceChildren();
+  for(const row of rows){
+   const line=document.createElement('div');
+   line.className='reminder-review-row';
+   const info=document.createElement('div'),heading=document.createElement('strong'),detail=document.createElement('span');
+   heading.textContent=[row.due,'满 '+row.age+' 天',row.code].filter(Boolean).join(' · ');
+   detail.textContent=['商品 ID '+row.item_id,row.title].filter(Boolean).join(' · ');
+   info.append(heading,detail);
+   const actions=document.createElement('div');
+   for(const [action,label] of [['confirm','群里已收到'],['resend','未收到，补发']]){
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent=label;
+    button.dataset.job='';
+    button.dataset.action=action;
+    button.addEventListener('click',()=>run('taobao-reminders',async()=>{
+     const {item_id,age,due,attempt}=row;
+     try{
+      const message=await call('taobao-reminders-'+action,{item_id,age,due,attempt});
+      if(message){
+       reminderField('progress').textContent=message;
+       reminderField('result').hidden=true;
+       await refreshReminderRows(message);
+      }
+     }catch(error){
+      await refreshReminderRows(error.message);
+     }
+    }));
+    actions.append(button);
+   }
+   line.append(info,actions);
+   list.append(line);
+  }
+  refreshActions();
+ }catch(error){
+  if(revision!==pendingRevision)return;
+  list.replaceChildren();
+  panel.hidden=false;
+  reminderField('review-note').hidden=true;
+  reminderField('review-title').textContent='待核实记录读取失败';
+  reminderField('review-status').textContent=[note,error.message].filter(Boolean).join(' ');
+ }
+}
+reminderField('refresh').addEventListener('click',()=>refreshReminderRows());
 function renderReminders(state) {
  if(state.traffic)renderTraffic(state.traffic);
  independentReminder = state.nativeAgent;
@@ -1168,6 +1227,7 @@ function renderReminders(state) {
  refreshActions();
 }
 function loadReminders() {
+ void refreshReminderRows();
  return call('taobao-reminders-status').then(renderReminders).catch(error => {
   statusFor('taobao-reminders').textContent = error.message;
  });
@@ -1195,8 +1255,8 @@ reminderField('preview').addEventListener('click', () => run('taobao-reminders',
 }));
 reminderField('run-now').addEventListener('click', () => run('taobao-reminders', async () => {
  reminderField('result').hidden = true;
- const state = await call('taobao-reminders-run-now');
- renderReminders({...state, message:'巡检完成。'});
+ const state = await call('taobao-reminders-run-now').finally(()=>refreshReminderRows());
+ renderReminders({...state, message:state.message.includes('发送结果未知')?'巡检已完成，请核对飞书群消息。':'巡检完成。'});
  reminderField('result').textContent = state.message;
  reminderField('result').hidden = false;
 }));
@@ -1218,7 +1278,9 @@ const diagnostics=setupDiagnostics({tools:projects,request:call,toast(message){
 let toastTimeout;
 let taskStateRevision=0,taskStateCheck=null;
 function renderTask(task){
+ const scheduledEnded=currentTask?.action==='taobao-reminders-scheduled'&&!task;
  currentTask=task;
+ if(scheduledEnded && openToolName==='taobao-reminders')void refreshReminderRows();
  diagnostics.setJob(task||(localTool?{tool:localTool}:null));
  refreshActions();
  refreshToolWhenIdle();

@@ -68,7 +68,9 @@ function setupBusiness(win,app){
     const linkSkipped=stock?.outcome==='linkSkipped';
     const incompleteStockBatch=tool==='erp-stock-rules'&&
       ((data?.complete===false&&!data.cancelled)||data?.schedule?.state==='review'||linkSkipped);
-    activity.record({action,tool,ok:!incompleteStockBatch,ms:Date.now()-started,
+    const uncertain = action==='taobao-reminders-run-now' && data?.message?.includes('发送结果未知');
+    activity.record({action,tool,ok:!incompleteStockBatch&&!uncertain,ms:Date.now()-started,
+     ...(uncertain&&{error:'巡检已完成，部分飞书消息发送结果未知，请核对群消息。'}),
      erpPage:task.erpPage,stock,code:linkSkipped?'LINK_TIMEOUT':undefined,
      ...(incompleteStockBatch&&{step:task.step,error:data.error||data.schedule?.message||'库存规则批次未完成。'})});
     return {ok:true,data};
@@ -90,7 +92,9 @@ function setupBusiness(win,app){
   const started=Date.now();
   try{
    const result=await requestContext.run(context,()=>exclusive(fn,context));
-   activity.record({...context,ok:true,ms:Date.now()-started});
+   const uncertain=result?.includes('发送结果未知');
+   activity.record({...context,ok:!uncertain,ms:Date.now()-started,
+    ...(uncertain&&{error:'巡检已完成，部分飞书消息发送结果未知，请核对群消息。'})});
    return result;
   }
   catch(error){activity.record({...context,ok:false,ms:Date.now()-started,code:error.code,stack:error.stack,error:error.message});throw error;}
@@ -158,7 +162,7 @@ function setupBusiness(win,app){
    if(!status)return;
    const stock=stockRunEvidence(before,status);
    const linkSkipped=stock?.outcome==='linkSkipped';
-   const ok=status.state!=='review' && !status.readRetry && !linkSkipped;
+   const ok=status.state!=='review' && !status.loginRecheck && !status.readRetry && !linkSkipped;
    const busyResponse=['retry','skipped'].includes(stock?.outcome);
    let reason=status.message||'';
    for(const rule of before?.rules||[])if(rule.name)reason=reason.replaceAll(rule.name,'[规则]');
@@ -180,6 +184,9 @@ function setupBusiness(win,app){
  handle('business-taobao-reminders-status',reminders.status);
  for(const method of ['save','login','preview'])handle('business-taobao-reminders-'+method,(...args)=>exclusive(()=>reminders[method](...args)));
  handle('business-taobao-reminders-run-now',()=>exclusive(reminders.runNow));
+ handle('business-taobao-reminders-pending',reminders.pending);
+ for(const action of ['confirm','resend'])
+  handle('business-taobao-reminders-'+action,selection=>exclusive(()=>reminders.resolve(action,selection)));
  for(const method of ['choose','plan','preview','offline','resume','apply','reveal'])
   handle('business-taobao-reminders-traffic-'+method,()=>exclusive(reminders.traffic[method]));
  const stock=require('./taobao-stock.cjs').createTaobaoStockTool({app,win,dialog,shell:require('electron').shell,progress:message=>progress('taobao-stock',message)});

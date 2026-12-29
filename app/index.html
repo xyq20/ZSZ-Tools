@@ -74,7 +74,7 @@
             <strong class="project-title">库存规则批量上传</strong>
             <span class="project-description">核对快麦库存规则并逐条提交</span><span class="project-arrow" aria-hidden="true">›</span>
           </button></li>
-          <li><button type="button" class="project-link" data-view="taobao-reminders" data-keywords="千牛 商品 创建 7天 15天 次日 飞书 机器人 定时 巡检 新品数据 补表 手淘 生意参谋 30天">
+          <li><button type="button" class="project-link" data-view="taobao-reminders" data-keywords="千牛 商品 创建 7天 15天 次日 飞书 机器人 定时 巡检 新品数据 补表 手淘 生意参谋 30天 待核实 补发">
             <strong class="project-title">淘宝商品提醒</strong>
             <span class="project-description">7 天和 15 天提醒 · 新品数据补表</span><span class="project-arrow" aria-hidden="true">›</span>
           </button></li>
@@ -133,6 +133,15 @@
 </section>
 <section id="taobao-reminders" hidden>
   <h1>淘宝商品提醒（谭）</h1>
+  <div id="taobao-reminders-review" hidden>
+    <div class="reminder-review-heading">
+      <h2 id="taobao-reminders-review-title">飞书提醒待核实</h2>
+      <button type="button" id="taobao-reminders-refresh" data-job>刷新记录</button>
+    </div>
+    <p id="taobao-reminders-review-note">请用商品 ID 和提醒天数核对飞书群。待核实的记录不会自动重发，其他提醒正常巡检。</p>
+    <div id="taobao-reminders-review-rows"></div>
+    <p id="taobao-reminders-review-status" role="status" aria-live="polite"></p>
+  </div>
   <div class="traffic-panel">
     <div class="traffic-heading">
       <h2>新品数据补表</h2><span>手动运行</span>
@@ -159,7 +168,7 @@
   </div>
   <h2>飞书提醒</h2>
   <p>NEIGBORL 钊叔制 · 千牛商品创建满 7 天、满 15 天后的次日，各提醒一次。</p>
-  <p class="notice">「立即运行」会打开浏览器巡检。每次巡检完成后，飞书机器人都会发结果并 @小谭。</p>
+  <p class="notice">「立即运行」会从上次巡检进度接着查，补发未发送过的到期提醒并 @小谭。已发送和待核实的记录都会跳过。</p>
   <div class="toolbar">
     <button id="taobao-reminders-login" data-job>扫码登录千牛</button>
     <button id="taobao-reminders-preview" data-job>预览待发提醒</button>

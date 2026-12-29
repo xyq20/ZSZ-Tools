@@ -32,6 +32,7 @@ function validTask(task) {
 
 function createErpStockSchedule({file, execute, notify, now = Date.now, watch, stopWatch}) {
   let checking = false;
+  let watchDone;
   let plan = null;
   try {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -59,6 +60,9 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     if (saved.task && (!saved.byProgress || saved.retry || !validTask(saved.task) ||
         saved.results?.[saved.index]?.number !== saved.rules[saved.index].number ||
         saved.results[saved.index].status !== '快麦已受理')) throw Error('Invalid task');
+    if (saved.loginCheck != null && (!saved.task || !['pending','done'].includes(saved.loginCheck))) {
+      throw Error('Invalid login check');
+    }
     if (saved.readRetry != null && (!Number.isInteger(saved.readRetry) || saved.readRetry < 0 ||
         saved.readRetry > READ_RETRY_MINUTES.length || (saved.readRetry && !saved.task))) throw Error('Invalid read retry');
     if ((saved.state === 'pending' && (saved.index || saved.retry)) || saved.task) {
@@ -91,6 +95,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     const {state, nextAt, minutes, rules, message, results, round, resultRound} = plan;
     const {mode, index, retry} = plan;
     return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry,
+      ...(plan.loginCheck==='pending' && state==='pending' && {loginRecheck:true}),
       ...(canResume() && {canResume:true}), ...(plan.readRetry && {readRetry:plan.readRetry}),
       byProgress:plan.byProgress, percent:plan.task?.percent, reviewAt:plan.reviewAt,
       reviewStep:plan.reviewStep, ruleStartedAt:plan.ruleStartedAt};
@@ -189,21 +194,25 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
   // While waiting, only query the bound task. A restart can safely resume this read.
   async function checkTask() {
     const {task, index, rules, session} = plan;
+    const restoreLogin = plan.loginCheck === 'pending';
     const current = () => plan.state === 'pending' && plan.task?.id === task.id;
-    const update = percent => {
+    const update = (percent, host = task.host) => {
       if (!current()) return;
-      const updated = {...task, percent};
+      const updated = {...task, percent, host};
       if (!validTask(updated)) throw Error('快麦任务进度无效。');
       const results = plan.results.map((row,i)=>i === index ? {...row,percent} : row);
       const next = {...plan, results, task:updated, readRetry:0, message:''};
+      if (restoreLogin) next.loginCheck = 'done';
       if (percent >= 80) {
+        delete next.loginCheck;
         delete next.task;
         save(advance(next, now()));
-      } else if (percent !== plan.task.percent || plan.readRetry) save(next);
+      } else if (percent !== plan.task.percent || plan.readRetry || restoreLogin) save(next);
     };
     checking = true;
     try {
-      const result = await watch({action:'watch',task,session,name:rules[index].name}, percent=>{
+      const result = await watch({action:'watch',task,session,name:rules[index].name,
+        ...(restoreLogin && {restoreLogin:true, fingerprint:plan.fingerprint})}, percent=>{
         if (percent < 80) update(percent);
       });
       if (current() && !result?.cancelled) {
@@ -211,15 +220,20 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
         if (result.readFailure || result.loginRequired) {
           const attempt=plan.readRetry||0;
           const minutes=READ_RETRY_MINUTES[attempt];
-          if (!result.loginRequired && minutes) {
+          if (result.sessionRejected === true && result.loginRequired && !plan.loginCheck) {
+            // One session check per accepted task, including across restarts. No upload fallback.
+            save({...plan,loginCheck:'pending',readRetry:0,nextAt:now()+60_000,
+              message:result.loginRequired+'1 分钟后尝试复用现有登录，只查询原任务。'});
+          } else if (!result.loginRequired && minutes && !restoreLogin) {
             // Retain the binding, not the upload job. This timer can only enter checkTask().
             save({...plan,readRetry:attempt+1,nextAt:now()+minutes*60_000,
               message:result.readFailure+'。仅重查原任务进度（'+(attempt+1)+'/'+READ_RETRY_MINUTES.length+'）。'});
           } else {
-            const reason=result.loginRequired || result.readFailure+'。自动重查已用完。';
-            save({...plan,state:'review',readPaused:true,message:'快麦已受理。'+reason+' 核对后可继续跟进原任务。'});
+            const reason=result.loginRequired || result.readFailure+(restoreLogin?'。登录复查未完成。':'。自动重查已用完。');
+            save({...plan,state:'review',loginCheck:restoreLogin?'done':plan.loginCheck,readPaused:true,
+              message:'快麦已受理。'+reason});
           }
-        } else update(result.percent);
+        } else update(result.percent, restoreLogin ? result.host : task.host);
       }
     } catch (error) {
       if (current()) save({...plan,state:'review',message:'已受理，进度待核实。'+error.message});
@@ -232,7 +246,10 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
   async function runDue() {
     const instant = now();
     if (checking || plan?.state !== 'pending' || instant < plan.nextAt) return;
-    if (plan.task) return checkTask();
+    if (plan.task) {
+      watchDone = checkTask();
+      return watchDone;
+    }
     const startRound = plan.index === 0 && !plan.retry;
     const round = startRound ? {number:(plan.round?.number ?? 0) + 1, startedAt:instant} : plan.round;
     const active = {...plan, round, ruleStartedAt:instant,
@@ -266,6 +283,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
   return {
     status,
     isChecking: () => checking,
+    waitForCancelledWatch: () => checking && plan?.state==='cancelled' ? watchDone : undefined,
     isDue: () => !checking && plan?.state === 'pending' && now() >= plan.nextAt,
     schedule(value, rules, fingerprint, session, mode='continuous') {
       if (!['once','continuous'].includes(mode)) throw Error('无效的上传任务。');
@@ -297,7 +315,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       if (plan?.state !== 'pending') throw Error('当前没有等待执行的上传任务。');
       if (checking) stopWatch?.();
       const results = plan.results?.map(row=>row.status==='等待重试' ? {...row,status:'未提交'} : row);
-      return save({...plan, results, state:'cancelled', task:undefined, retry:0, readRetry:0, message:plan.task?'已停止跟进，快麦已受理的任务仍会继续。':undefined});
+      return save({...plan, results, state:'cancelled', task:undefined, loginCheck:undefined, retry:0, readRetry:0, message:plan.task?'已停止跟进，快麦已受理的任务仍会继续。':undefined});
     },
     runDue,
   };

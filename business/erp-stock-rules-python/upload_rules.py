@@ -41,6 +41,10 @@ class PersonNeeded(RuntimeError):
     """The ERP shows a page that needs a person, so a browser without a window cannot continue."""
 
 
+class SessionRejected(PersonNeeded):
+    """ERP business code 901 during a read, distinct from a login page or access denial."""
+
+
 @dataclass(frozen=True)
 class Rule:
     page_number: int
@@ -644,6 +648,8 @@ def task_snapshot(page):
             detail += f" · HTTP {status}"
         if code is not None:
             detail += f" · 业务码 {code}"
+        if code == 901 and status == 200:
+            raise SessionRejected(f"快麦登录状态失效（{detail}）。")
         if status == 401 or code == 901:
             raise PersonNeeded(f"快麦要求重新登录（{detail}）。请点击「读取规则」登录。")
         if status == 403:
@@ -776,6 +782,8 @@ def watch_task(job, report):
     for attempt in range(3):
         try:
             return watch_once(job, report)
+        except SessionRejected as exc:
+            return {"id": job["task"]["id"], "loginRequired": str(exc), "sessionRejected": True}
         except PersonNeeded as exc:
             return {"id": job["task"]["id"], "loginRequired": str(exc)}
         except Error as exc:
@@ -804,7 +812,16 @@ def watch_once(job, report):
         if not browser:
             leave_local_network_undecided(context, page)
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            if cancel.exists():
+                return {"cancelled": True}
+            if job.get("restoreLogin"):
+                # Only reuse existing sessions. Never submit a login form or an upload here.
+                panel = reach_rules_page(page, lambda _: None, job.get("cookies", ()), allow_login=False, timeout=45)
+                rules, _, _ = collect_rules(panel)
+                if catalog_fingerprint(rules, page.url) != job["fingerprint"]:
+                    raise RuntimeError("跟进原任务时规则清单已变化，请核对原任务。")
+            else:
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
             deadline = time.monotonic() + 480
             failures = 0
             percent = task["percent"]
@@ -820,6 +837,9 @@ def watch_once(job, report):
                         return {"id": task["id"], "readFailure": f"连续 3 次查询失败（{task_error_detail(exc)}）"}
                 else:
                     failures = 0
+                    if job.get("restoreLogin"):
+                        # tracked_percent checked the account, task, operator, time and rule on this host.
+                        return {"percent": percent, "id": task["id"], "host": urlsplit(page.url).hostname}
                     if percent >= 80 or time.monotonic() >= deadline:
                         return {"percent": percent, "id": task["id"]}
                     report(percent)

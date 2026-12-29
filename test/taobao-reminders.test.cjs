@@ -254,3 +254,69 @@ test('traffic entry point runs with the isolated Python bundled for colleagues',
   assert.match(call.stdout,/--plan/);
   assert.match(call.stdout,/--offline/);
 });
+
+test('review is bound to one local ledger entry and never sends on cancel or acknowledgement', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'toolkit-reminder-review-'));
+  const row = {item_id:'1000000000002',age:15,due:'2026-12-23',attempt:'legacy',title:'示例商品',code:'EXAMPLE-01'};
+  let response=0;
+  const calls=[], prompts=[];
+  const tool=createTaobaoReminders({
+    platform:'win32',app:{isPackaged:false,getPath:()=>root},blocked:()=>true,progress:()=>{},
+    safeStorage:{isEncryptionAvailable:()=>true,encryptString:Buffer.from},
+    browserFinder:()=>{throw Error('Review must not launch Chrome');},
+    dialog:{showMessageBox:async(_win,options)=>{prompts.push(options);return {response};}},
+    runner:async(_python,script,flags,_env,data)=>{
+      assert.equal(path.basename(script),'remind.py');
+      if(flags[1]==='list')return JSON.stringify([row]);
+      calls.push({flags,data});
+      return 'ok';
+    },
+  });
+  t.after(async()=>{tool.stop();await fs.rm(root,{recursive:true,force:true});});
+  assert.deepEqual(await tool.pending(),[row]);
+  await assert.rejects(tool.resolve('resend',row),/Webhook/);
+  await assert.rejects(tool.resolve('confirm',{...row,due:'2026-12-24'}),/已变化/);
+  assert.equal(prompts.length,0);
+  await tool.save({...settings,enabled:false});
+  assert.equal(await tool.resolve('resend',row),null);
+  assert.equal(prompts[0].defaultId,0);
+  assert.match(prompts[0].detail,/1000000000002/);
+  assert.equal(calls.length,0);
+  response=1;
+  const forged={...row,title:'替换标题',webhook:'spoof',recipient:'spoof'};
+  await tool.resolve('resend',forged);
+  assert.ok(!prompts[1].detail.includes('替换标题'));
+  assert.equal(calls[0].data.webhook,webhook);
+  assert.equal(calls[0].data.recipient,settings.recipient);
+  assert.equal(calls[0].data.age,'15');
+  assert.deepEqual(calls[0].flags,['--review','resend','--settings-stdin']);
+  await tool.resolve('confirm',row);
+  assert.deepEqual(calls[1].flags,['--review','confirm','--settings-stdin']);
+  assert(!('webhook' in calls[1].data));
+  assert(!('recipient' in calls[1].data));
+});
+
+test('old pending ledger opens read-only and can be confirmed without credentials or Chrome', async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'toolkit-legacy-'));
+  const directory=path.join(root,'taobao-reminders');
+  const ledger=path.join(directory,'reminders.sqlite3');
+  const {python}=runtimePaths({isPackaged:false});
+  const tool=createTaobaoReminders({platform:'win32',app:{isPackaged:false,getPath:()=>root},
+    progress:()=>{},blocked:()=>true,browserFinder:()=>null,dialog:{showMessageBox:async()=>({response:1})}});
+  t.after(async()=>{tool.stop();await fs.rm(root,{recursive:true,force:true});});
+  assert.deepEqual(await tool.pending(),[]);
+  await fs.mkdir(directory);
+  const result=spawnSync(python,['-I','-B','-c',`import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+db.executescript("""CREATE TABLE delivery(item_id TEXT, age INTEGER, due DATE, state TEXT, PRIMARY KEY(item_id,age));
+INSERT INTO delivery VALUES ('101',7,'2026-12-15','sent'),('101',15,'2026-12-23','sending'),('102',15,'2026-12-23','sending');""")
+db.close()`,ledger],{encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  const original=await fs.readFile(ledger);
+  const rows=await tool.pending();
+  assert.equal(rows.length,2);
+  assert.deepEqual(await fs.readFile(ledger),original);
+  assert.match(await tool.resolve('confirm',rows[0]),/未发送/);
+  assert.deepEqual(await tool.pending(),rows.slice(1));
+  await assert.rejects(tool.resolve('confirm',rows[0]),/已变化/);
+});

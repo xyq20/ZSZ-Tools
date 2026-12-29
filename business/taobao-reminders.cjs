@@ -52,7 +52,8 @@ function runPython(python, script, flags, env, settings, onProgress) {
     });
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', text => {
-      stdout = (stdout + text).slice(-40_000);
+      stdout += text;
+      if (!flags.includes('--review')) stdout = stdout.slice(-40_000);
       if (onProgress) {
         const line = stdout.trimEnd().split(/\r?\n/).at(-1);
         if (line && !line.startsWith('{')) onProgress(line);
@@ -152,7 +153,7 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
   function status() { loadSettings(); return peekStatus(); }
 
   async function execute(script, flags = [], settings) {
-    const offline = flags.includes('--plan') || flags.includes('--offline');
+    const offline = flags.includes('--plan') || flags.includes('--offline') || flags.includes('--review');
     const executable = offline ? '' : browserFinder();
     if (!offline && !executable) throw Error('请先安装 Google Chrome 或 Microsoft Edge');
     return runner(python, path.join(scripts, script), flags, {
@@ -161,6 +162,45 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
   }
 
   const traffic = createTrafficPanel({execute, stateDir, win, dialog, shell, platform});
+
+  function manualDeliverySettings() {
+    const {hasWebhook, recipient} = status();
+    if (!nativeAgent && configError) throw Error(configError);
+    if (!hasWebhook) throw Error('请先配置飞书机器人 Webhook');
+    if (!recipient) throw Error('请先配置小谭的飞书用户 ID');
+    const webhook = nativeAgent ? (fs.existsSync(nativeWebhookFile) ? null : defaults.webhook) : config.webhook;
+    return {webhook, recipient};
+  }
+
+  async function pending() {
+    const rows = JSON.parse(await execute('remind.py', ['--review', 'list']));
+    if (!Array.isArray(rows)) throw Error('无法读取待核实记录');
+    return rows;
+  }
+
+  async function resolve(action, selection) {
+    if (!['confirm','resend'].includes(action)) throw Error('未知核实操作');
+    // Only the ledger can supply the dialog text. Renderer input is a selection, never a message or destination.
+    const row = (await pending()).find(record =>
+      ['item_id','age','due','attempt'].every(field => record[field] === selection?.[field]));
+    if (!row) throw Error('记录已变化，请刷新后核对');
+    const resend = action === 'resend';
+    const settings = resend ? manualDeliverySettings() : {};
+    const {response} = await dialog.showMessageBox(win, {
+      type:resend ? 'warning' : 'question', defaultId:0, cancelId:0,
+      buttons:['取消', resend ? '确认补发一条' : '标记已收到'],
+      message:resend ? '已核对飞书群，确定这条提醒没有收到？' : '确认已在飞书群看到这条提醒？',
+      detail:[row.title, row.code && '商家编码 '+row.code, '商品 ID '+row.item_id,
+        row.due+' · 满 '+row.age+' 天提醒',
+        resend ? '将向当前配置的飞书群补发这一条并 @小谭。原消息若已送达，群里会出现重复提醒。'
+               : '只更新这条记录的状态，不发送消息。'].filter(Boolean).join('\n')
+    });
+    if (response !== 1) return null;
+    const {item_id,age,due,attempt} = row;
+    lastResult = await execute('remind.py', ['--review',action,'--settings-stdin'],
+      {...settings, item_id, age:String(age), due, attempt});
+    return lastResult;
+  }
 
   async function tick() {
     if (stopped || active || blocked() || nativeAgent || !config.enabled || configError) return;
@@ -186,7 +226,7 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
   timer?.unref();
   const initialTick = nativeAgent ? null : setImmediate(() => { void tick(); });
   return {
-    peekStatus, status, traffic,
+    peekStatus, status, traffic, pending, resolve,
     async save(value) {
       loadSettings();
       const next = parseSettings(value, config, defaults);
@@ -222,20 +262,11 @@ function createTaobaoReminders({app, safeStorage, progress, exclusive, blocked, 
       return {...status(), message};
     },
     async runNow() {
-      const {hasLogin, hasWebhook, recipient} = status();
-      if (!hasLogin) throw Error('请先扫码登录千牛');
-      if (!nativeAgent && configError) throw Error(configError);
-      if (!hasWebhook) throw Error('请先配置飞书机器人 Webhook');
-      if (!recipient) throw Error('请先配置小谭的飞书用户 ID');
+      if (!status().hasLogin) throw Error('请先扫码登录千牛');
+      const settings = manualDeliverySettings();
       const {day} = beijingClock(now());
       progress('正在查询千牛商品，完成后将发送飞书消息…');
-      lastResult = nativeAgent
-        ? await execute('remind.py', ['--run-now', '--settings-stdin'], {
-          webhook: fs.existsSync(nativeWebhookFile) ? null : defaults.webhook, recipient,
-        })
-        : await execute('remind.py', ['--run-now', '--settings-stdin'], {
-          webhook: config.webhook, recipient: config.recipient,
-        });
+      lastResult = await execute('remind.py', ['--run-now', '--settings-stdin'], settings);
       completedDay = day;
       retryAfter = 0;
       return {...status(), message: lastResult};

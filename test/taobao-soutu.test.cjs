@@ -176,11 +176,19 @@ test('搜推核对阶段只读，并仅提交再确认且未变动的原分组',
   assert.equal(partial.matched, 1);
   assert.equal(snapshots.at(-1).stage, 'partial');
   fixtureState = { previous: { status: 'pending', group: '另一款/1' } };
+  const unrelated = await tool.plan(twoGroups);
+  assert.equal(unrelated.ready, true);
+  assert.equal(unrelated.pending, '');
+  assert.equal(unrelated.matched, 1);
+  assert.equal(snapshots.at(-1).stage, 'partial');
+  fixtureState['state-record'] = { status: 'pending', group: group.key, itemId };
   const blocked = await tool.plan(twoGroups);
   assert.equal(blocked.ready, false);
-  assert.equal(blocked.pending, '另一款/1');
-  assert.equal(blocked.matched, 1);
+  assert.equal(blocked.pending, group.key);
+  assert.equal(blocked.matched, 0);
+  assert.ok(blocked.rows.some(row => row.pending && !row.itemId));
   assert.equal(snapshots.at(-1).stage, 'pending');
+  await assert.rejects(tool.publish(), /先核对/);
   await tool.cleanup();
 });
 
@@ -253,6 +261,71 @@ test('核对后取消勾选只发布仍选中的通过组，并拒绝新增分�
   assert.match(dialogs[1].detail, /1 款/);
   assert.deepEqual(submitted, ['保留/1', '保留/2']);
   assert.equal(checks, 3);
+});
+
+test('Windows 旧待确认不阻塞 15 组，混选时从确认、发布和归档清单中排除待确认组', async t => {
+  const source = await mkdtemp(path.join(tmpdir(), 'soutu-old-pending-'));
+  t.after(() => rm(source, { recursive: true, force: true }));
+  const { productKey } = await import('../modules/taobao-soutu/materials.mjs');
+  const itemId = '1000000000001';
+  const makeGroup = (keyword, name) => ({ keyword, key: keyword + '/' + name, images: [1, 2, 3], fingerprint: name });
+  const brown = makeGroup('示例款', '棕色');
+  const fresh = Array.from({ length: 15 }, (_, index) => makeGroup('其他款', String(index)));
+  const context = new EventEmitter();
+  context.pages = () => [{ isClosed: () => false }];
+  context.close = async () => context.emit('close');
+  const pending = { status: 'pending', group: brown.key, itemId };
+  const state = { [productKey(brown, itemId)]: pending };
+  const confirmations = [];
+  const core = {
+    productKey,
+    MaterialPage: class {
+      constructor(page) { this.page = page; }
+      async checkAccess() {}
+      async retry(work) { return work(); }
+      async findProductRow() { return { row: { innerText: async () => '商品信息' } }; }
+    },
+    validateItemId: value => value,
+    launchBrowser: async () => context,
+    scanMaterials: async () => [...fresh, brown],
+    readState: async () => state,
+    resolveJobs: async (_page, jobs) => jobs.map(job => ({ ...job, itemId })),
+    lockRuntime: async () => async () => {},
+    lockPublishSource: async () => async () => {},
+    async archivesFor(_cfg, _current, resolved) {
+      assert.deepEqual(resolved.map(job => job.group), fresh);
+      return new Map();
+    },
+    async runResolved({ resolved }) {
+      assert.deepEqual(resolved.map(job => job.group), fresh);
+      return { completed: resolved.length, archived: [] };
+    },
+  };
+  const tool = createTaobaoSoutuTool({
+    app: { getPath: () => source }, platform: 'win32', findBrowser: () => 'fixture', coreLoader: async () => core,
+    progress: () => {},
+    dialog: {
+      showOpenDialog: async () => ({ filePaths: [source] }),
+      async showMessageBox(_win, options) { confirmations.push(options); return { response: 1 }; },
+    },
+  });
+  t.after(() => tool.cleanup());
+  await tool.choose();
+  const selection = fresh.map(({ key }) => ({ key }));
+  const clean = await tool.plan(selection);
+  assert.equal(clean.pending, '');
+  assert.equal(clean.ready, true);
+  assert.equal(clean.matched, 15);
+  const mixed = [...selection, { key: brown.key, itemId }];
+  const review = await tool.plan(mixed);
+  assert.equal(review.pending, brown.key);
+  assert.equal(review.matched, 15);
+  assert.equal(review.ready, true);
+  assert.equal(review.rows.find(row => row.key === brown.key).pending, true);
+  assert.equal((await tool.publish(mixed)).completed, 15);
+  assert.match(confirmations[0].message, /15 组/);
+  assert.match(confirmations[0].detail, /1 组待核对/);
+  assert.deepEqual(state[productKey(brown, itemId)], pending);
 });
 
 test('Mac 搜推用专用 Chrome 恢复会话，打开和退出均不访问工具箱钥匙串', {

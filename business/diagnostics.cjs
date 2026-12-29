@@ -12,7 +12,7 @@ const KB = 1024, MB = 1024 * KB;
 const STATE_MAX_BYTES = 16 * MB;
 const TOOL_PREFIXES = ['erp-stock-rules', 'taobao-reminders', 'taobao-stock', 'taobao-soutu', 'return-rate', 'monthly', 'report', 'price', 'sycm', 'taobao'];
 const TOOL_KEYS = ['report', 'price', 'monthly', 'return-rate', 'taobao', 'taobao-reminders', 'taobao-stock', 'sycm', 'taobao-soutu'];
-const QUIET_SUCCESS = new Set(['return-rate-status', 'taobao-reminders-status',
+const QUIET_SUCCESS = new Set(['return-rate-status', 'taobao-reminders-status', 'taobao-reminders-pending',
   'taobao-settings', 'taobao-history', 'taobao-soutu-history']);
 const ERP_DOMAIN = /(^|\.)(superboss\.cc|kuaimai\.com)$/;
 const JOB_NAME = /^\d{8}_\d{6}_[0-9a-f]{8}$/;
@@ -199,7 +199,7 @@ function stockRunEvidence(before, after) {
   const row=after.results?.[index];
   const matches=row?.number===number && after.round && after.round.number===after.resultRound?.number;
   const retry=after.state==='pending' && after.retry>0;
-  const recheck=after.state==='pending' && after.readRetry>0;
+  const recheck=after.state==='pending' && (after.loginRecheck || after.readRetry>0);
   const outcome=after.state==='review'?'review':after.state==='cancelled'?'cancelled':recheck?'recheck':retry?'retry':
     matches && row.status?.includes('跳过')?(row.linkIssues?.length?'linkSkipped':'skipped'):after.percent!=null?'watching':
     tracking?'advanced':matches && row.status==='快麦已受理'?'accepted':undefined;
@@ -792,7 +792,7 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
     const counts = Array.isArray(results) ? {accepted:results.filter(row=>row?.status==='快麦已受理').length, total:results.length} : null;
     const tracking = state === 'pending' && Number.isFinite(record.percent);
     const next = tracking ? {percent:record.percent,
-      ...(record.readRetry && {readRetry:record.readRetry,at:iso(record.nextAt),reason:clean(record.message,240)}),
+      ...((record.readRetry || record.loginRecheck) && {readRetry:record.readRetry,loginRecheck:record.loginRecheck,at:iso(record.nextAt),reason:clean(record.message,240)}),
       number:numberOrNull(record.rules?.[record.index]?.number)}
       : state === 'pending' ? {
       at:iso(record.nextAt), number:numberOrNull(record.rules?.[record.index]?.number),

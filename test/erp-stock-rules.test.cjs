@@ -250,3 +250,62 @@ test('single skipped rule is not reported as accepted',async t=>{
  assert.notEqual(result.complete,true);
  assert.equal(tool.scheduleDue(),false);
 });
+
+test('persistent 901 checks scoped login once then requires the person, never resubmits',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'stock-recheck-'));
+ t.after(()=>fs.rm(root,{recursive:true,force:true}));
+ const jobs=[];
+ let clock=0;
+ const tool=createErpStockRulesTool({app:{getPath:()=>root},progress:()=>{},now:()=>clock,
+  getCookies:async()=>['erp1.superboss.cc','outside.example'].map(domain=>({domain,name:'session',value:'test-only'})),
+  dialog:{showMessageBox:async()=>({response:1})},runner:async(_,job)=>{
+   jobs.push(job);
+   if(job.action==='list')return {session:'account',fingerprint:'f',rules:[{name:'example',number:1,manual_status:'启用',created_at:'2026-01-01'}]};
+   if(job.action==='upload')return {complete:true,rows:[{number:1,status:'快麦已受理'}],
+    task:{id:15,host:'erp1.superboss.cc',opTime:1000,percent:47}};
+   return {id:15,sessionRejected:true,loginRequired:'业务码 901'};
+  }});
+ await tool.list();
+ await tool.upload([1],'progress');
+ assert.equal((await tool.runScheduled()).loginRecheck,true);
+ clock=60000;
+ const paused=await tool.runScheduled();
+ assert.equal(paused.state,'review');
+ assert.equal(paused.canResume,true);
+ assert.deepEqual(jobs.map(job=>job.action),['list','upload','watch','watch']);
+ assert.deepEqual(jobs[2].cookies,[]);
+ assert.deepEqual(jobs[3].cookies.map(c=>c.domain),['erp1.superboss.cc']);
+ assert.doesNotMatch(await fs.readFile(path.join(root,'erp-stock-rules','schedule.json'),'utf8'),/test-only/);
+});
+
+test('read immediately after cancel waits for the previous profile owner to exit',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'stock-stop-'));
+ t.after(()=>fs.rm(root,{recursive:true,force:true}));
+ const ready=Promise.withResolvers(), exit=Promise.withResolvers();
+ let active=false;
+ const tool=createErpStockRulesTool({app:{getPath:()=>root},progress:()=>{},getCookies:async()=>[],
+  dialog:{showMessageBox:async()=>({response:1})},runner:async(_,job)=>{
+   if(job.action==='list'){
+    assert.equal(active,false);
+    return {session:'a',fingerprint:'f',rules:[{name:'example',number:1,manual_status:'启用',created_at:'2026-01-01'}]};
+   }
+   if(job.action==='upload')return {complete:true,rows:[{number:1,status:'快麦已受理'}],
+    task:{id:15,host:'erp1.superboss.cc',opTime:1000,percent:47}};
+   active=true;
+   ready.resolve(job.cancelFile);
+   await exit.promise;
+   active=false;
+   return {cancelled:true};
+  }});
+ await tool.list();
+ await tool.upload([1],'progress');
+ const watch=tool.runScheduled();
+ const file=await ready.promise;
+ await assert.rejects(tool.list(),/停止当前任务/);
+ tool.cancelSchedule();
+ await fs.access(file);
+ const listing=tool.list();
+ exit.resolve();
+ assert.equal((await watch).state,'cancelled');
+ assert.equal((await listing).length,1);
+});

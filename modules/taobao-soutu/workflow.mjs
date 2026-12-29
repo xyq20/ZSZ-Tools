@@ -190,11 +190,13 @@ async function archiveIfComplete(config, state, archives, keyword, onProgress) {
 }
 
 export async function runResolved({ material, config, runtime, resolved, archives = new Map(), state, publish = true, onProgress = console.log, onBatch }) {
-  const pending = Object.values(state).find(entry => entry.status === 'pending');
-  if (publish && pending) throw pendingError(`待确认记录：${pending.group} / ${pending.itemId}。请先在千牛核对。`);
   const unique = new Map();
   for (const { group, itemId } of resolved) {
     const key = productKey(group, itemId);
+    // Recheck the journal under the publication lock before the first upload.
+    if (publish && state[key]?.status === 'pending') {
+      throw pendingError(`待确认记录：${state[key].group} / ${itemId}。请先在千牛核对。`);
+    }
     if (publish && (state[key]?.status === 'published' || unique.has(key))) {
       onProgress(`跳过重复组 ${group.key} / ${itemId}`);
     } else {
