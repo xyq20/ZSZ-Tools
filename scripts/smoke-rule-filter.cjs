@@ -240,6 +240,9 @@ async function check() {
     const gap=page.getByLabel('上传间隔（分钟）',{exact:true});
     assert.equal(await gap.inputValue(),'10');
     const strategy=page.locator('#erp-stock-rules-strategy');
+    assert.equal(await strategy.inputValue(),'adaptive');
+    assert(await gap.isHidden());
+    await strategy.selectOption('progress');
     assert.equal(await strategy.inputValue(),'progress');
     assert(await gap.isHidden());
     await strategy.selectOption('interval');

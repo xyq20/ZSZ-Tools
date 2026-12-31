@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from upload_rules import (
     ACCOUNT_FINGERPRINT_PREFIX, LEGACY_ACCOUNT_PREFIX, PersonNeeded, account_fingerprint, catalog_fingerprint,
     collect_rules, export_rules, open_browser, reach_rules_page, read_account, run_batch, select_rules,
-    session_fingerprint, verify_approval, watch_task, LoginPage, PreflightError, task_snapshot, task_error_detail,
+    session_fingerprint, verify_approval, watch_task, LoginPage, PreflightError, task_snapshot, task_error_detail, SessionRejected, TaskReadError, matches_task, matches_rule_task, Error,
 )
 
 PAGE_SECONDS = 180
@@ -60,7 +60,44 @@ def busy_detail(page, session):
         return "无法读取占用情况 · " + task_error_detail(exc)
 
 
+def capacity_view(snapshot, job, rules):
+    """Count all inventory work, including other operators. Only follow IDs bound by this queue."""
+    window = job["capacity"]
+    limit = window["limit"]
+    if type(limit) is not int or not 1 <= limit <= 5 or account_fingerprint(snapshot["account"]) != job["session"]:
+        raise RuntimeError("容量检查时快麦账号或并行设置异常，已停止。")
+    rows = [r for r in snapshot["rows"] if r["module"] == 0]
+    active = [r for r in rows if r["status"] in (0, 1)]
+    live = []
+    for prior in window["jobs"]:
+        matches = [r for r in rows if r["id"] == prior["id"]]
+        if not matches:
+            raise PreflightError("CAPACITY_READ", "任务中心暂时看不到上一条已受理任务，未提交。")
+        row = matches[0]
+        if (len(matches) != 1 or row["opTime"] != prior["opTime"]
+                or not matches_task(row, rules[prior["number"]-1].name, snapshot)):
+            raise RuntimeError("已受理任务的时间、操作人或规则发生变化，请核对任务中心。")
+        if row["status"] in (0, 1):
+            live.append(prior["id"])
+        elif row["status"] != 2:
+            raise RuntimeError(f"已受理的规则 #{prior['number']} 已终止或状态异常，请核对任务中心。")
+    name = rules[job["numbers"][0]-1].name
+    duplicate = any(matches_rule_task(r, name) for r in active)
+    trace(f"任务中心 · 占用 {len(active)} · 当前上限 {limit} · 同规则执行中={duplicate}")
+    return {"used": len(active), "live": live, "duplicate": duplicate}
+
+
+def capacity_check(page, job, rules):
+    try:
+        return capacity_view(task_snapshot(page), job, rules)
+    except SessionRejected as exc:
+        raise PreflightError("ACCOUNT_LOGIN", str(exc)) from exc
+    except (TaskReadError, Error) as exc:
+        raise PreflightError("CAPACITY_READ", "容量检查失败 · " + task_error_detail(exc)) from exc
+
+
 def execute(job):
+    job = dict(job)
     action = job["action"]
     if action == "watch":
         return watch_task(job, lambda percent: send("progress", {"percent": percent}))
@@ -110,12 +147,28 @@ def run(job, *, background):
             }
         verify_approval(account, rules, page.url, job["session"], job["fingerprint"])
         selected = select_rules(rules, job["numbers"])
+        capacity = job.get("capacity")
+        view = {}
+        def blocked(snapshot):
+            view.update(capacity_view(snapshot, job, rules))
+            return view["duplicate"] or view["used"] >= capacity["limit"]
+
+        if capacity is not None:
+            if action != "upload" or job.get("track") is not True:
+                raise RuntimeError("自适应模式需要关联快麦任务。")
+            view = capacity_check(page, job, rules)
+            if view["duplicate"] or view["used"] >= capacity["limit"]:
+                return {"complete": False, "waiting": True, "capacity": view,
+                        "rows": [{"number": job["numbers"][0], "status": "等待空位"}]}
         job["_entered_batch"] = True
         trace("清单核对通过，准备确认框")
         result = run_batch(panel, selected, last_page, columns, action == "preview", announce,
                          expected_session=session, expected_catalog=catalog_fingerprint(rules, page.url),
-                         on_row=report_row, trace=trace, track=action == "upload" and job.get("track") is True)
+                         on_row=report_row, trace=trace, blocked=blocked if capacity else None,
+                         track=action == "upload" and job.get("track") is True)
 
+        if capacity:
+            result["capacity"] = view
         if result.get("retry"):
             trace("快麦返回 20030013，查询占用情况")
             result["busyDetail"] = busy_detail(page, job["session"])

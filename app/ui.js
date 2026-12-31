@@ -270,7 +270,8 @@ function renderErpRuleProgress({action,total,done,phase}){
 }
 function checkedErpRules(){return [...erpOrder];}
 function erpTiming(){
- return erpRuleField('strategy').value==='progress'?'progress':erpRuleField('gap-count').value;
+ const strategy=erpRuleField('strategy').value;
+ return strategy==='interval'?erpRuleField('gap-count').value:strategy;
 }
 function saveErpOrder(){
  const ranks=new Map(erpOrder.map((number,index)=>[number,index+1]));
@@ -463,19 +464,21 @@ function refreshErpRulesActions(locked){
  const waiting=erpSchedule?.state==='pending';
  const once=erpSchedule?.mode==='once'&&['pending','running','stopping'].includes(erpSchedule.state);
  const active=['pending','running','stopping'].includes(erpSchedule?.state);
- const tracking=active&&erpSchedule.byProgress;
+ const tracking=active&&(erpSchedule.byProgress||erpSchedule.adaptive);
  erpRuleField('strategy').disabled=locked||active;
  erpRuleField('sort').disabled=locked||!erpRulesReady||count<2||active;
  erpRuleField('list').disabled=locked||tracking;
+ const adaptive=erpTiming()==='adaptive';
  const byProgress=erpTiming()==='progress';
- erpRuleField('gap').hidden=byProgress;
- const validGap=byProgress||/^\d+$/.test(gap.value)&&gap.validity.valid;
+ erpRuleField('gap').hidden=byProgress||adaptive;
+ const validGap=byProgress||adaptive||/^\d+$/.test(gap.value)&&gap.validity.valid;
  erpRuleField('schedule-save').hidden=once||tracking;
  const resume=erpRuleField('schedule-resume');
  resume.hidden=!erpSchedule?.canResume;
  resume.textContent=erpSchedule?.recovery?'从本条继续上传':'继续跟进原任务';
  resume.disabled=locked||!erpRulesReady;
- erpRuleField('timing-hint').textContent=byProgress?
+ erpRuleField('timing-hint').textContent=adaptive?
+   '按顺序填补空位，最多同时处理 5 条。快麦忙时自动降低并行数，5 分钟后重试当前规则。':byProgress?
    '首条立即上传，每 5 秒查询快麦任务进度，达到 80% 后继续下一条。循环时按相同顺序从头开始。':(once?'本次只执行一轮。':
    '启用循环后立即上传第一条，最后一条之后按相同间隔回到第一条。')+
    '请保持电脑唤醒、工具箱运行及快麦登录。';
@@ -501,12 +504,12 @@ function renderErpSchedule(schedule){
  erpRuleField('details').hidden=!schedule?.rules?.length;
  const waiting=schedule?.state==='pending';
  erpRuleField('schedule-cancel').hidden=!['pending','running'].includes(schedule?.state);
- erpRuleField('schedule-interval').hidden=!waiting||schedule.byProgress;
+ erpRuleField('schedule-interval').hidden=!waiting||schedule.byProgress||schedule.adaptive;
  erpRuleField('schedule-save').textContent=waiting?'替换循环规则':'启用循环上传';
  erpRuleField('schedule-cancel').textContent=schedule?.mode==='once'?'停止上传':'停止循环';
  if(schedule){
   if(['pending','running','stopping'].includes(schedule.state)){
-   erpRuleField('strategy').value=schedule.byProgress?'progress':'interval';
+   erpRuleField('strategy').value=schedule.adaptive?'adaptive':schedule.byProgress?'progress':'interval';
   }
   if(schedule.minutes&&schedule.minutes!==previous?.minutes){
    erpRuleField('gap-count').value=String(schedule.minutes);
@@ -514,8 +517,8 @@ function renderErpSchedule(schedule){
   const index=schedule.index??0;
   const target=schedule.rules?.[index];
   const tracking=waiting&&schedule.percent!=null;
-  const starting=waiting&&!index&&!schedule.retry&&!schedule.recovery&&!tracking;
-  const label={pending:schedule.retry||schedule.recovery?'等待重试':starting?(schedule.round?'等待下一轮':'等待开始'):'等待下一条',running:'执行中',
+  const starting=waiting&&!schedule.capacity?.waiting&&!index&&!schedule.retry&&!schedule.recovery&&!tracking;
+  const label={pending:schedule.capacity?.waiting?'等待空位':schedule.retry||schedule.recovery?'等待重试':starting?(schedule.round?'等待下一轮':'等待开始'):'等待下一条',running:'执行中',
    stopping:'即将停止',review:'请核对结果',completed:'已完成',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
   const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
    day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
@@ -523,7 +526,7 @@ function renderErpSchedule(schedule){
     waiting&&!tracking?'下次北京时间 '+clock.format(schedule.nextAt):'';
   const round=schedule.round&&schedule.mode!=='once'?'第 '+(schedule.round.number+(starting?1:0))+' 轮':'';
   const current=target&&(waiting||schedule.state==='running'||schedule.state==='review')?(waiting&&!tracking&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
-  const gap=schedule.byProgress?'进度达 80% 继续':schedule.minutes?'每 '+schedule.minutes+' 分钟一条':'';
+  const gap=schedule.adaptive?'自适应 · 最近占用 '+schedule.capacity.used+' 条 · 当前上限 '+schedule.capacity.limit+' 条':schedule.byProgress?'进度达 80% 继续':schedule.minutes?'每 '+schedule.minutes+' 分钟一条':'';
   const paused=schedule.state==='review'&&schedule.percent!=null?'最后进度 '+schedule.percent+'%':'';
   const resumeHint=schedule.canResume?(schedule.recovery?'请读取规则核对账号，再点「从本条继续上传」。':'请先读取规则，再点击「继续跟进原任务」。'):'';
   status.textContent=[gap,tracking?'任务中心 '+schedule.percent+'%':label,round,current,paused,next,schedule.message,resumeHint].filter(Boolean).join(' · ');

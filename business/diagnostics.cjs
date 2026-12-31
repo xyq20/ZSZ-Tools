@@ -181,7 +181,7 @@ const linkCategory = /^(?:其他元素遮挡|加载遮罩|按钮位置不稳定|
 function stockTrace(value) {
   if (!isObject(value)) return null;
   const trace = {};
-  for (const key of ['number','position','total','round','retry','readRetry','minutes','percent']) {
+  for (const key of ['number','position','total','round','retry','readRetry','minutes','percent','used','limit']) {
     if (Number.isFinite(value[key]) && value[key]>=0) trace[key]=value[key];
   }
   if (Array.isArray(value.linkIssues)) {
@@ -189,7 +189,7 @@ function stockTrace(value) {
     if (issues.length) trace.linkIssues=issues;
   }
   if (['submit','watch','bind','preflight'].includes(value.phase)) trace.phase=value.phase;
-  if (['retry','recheck','recover','accepted','watching','advanced','skipped','linkSkipped','review','cancelled'].includes(value.outcome)) trace.outcome=value.outcome;
+  if (['slot','retry','recheck','recover','accepted','watching','advanced','skipped','linkSkipped','review','cancelled'].includes(value.outcome)) trace.outcome=value.outcome;
   if (typeof value.byProgress==='boolean') trace.byProgress=value.byProgress;
   if (value.nextAt && iso(value.nextAt)) trace.nextAt=iso(value.nextAt);
   if (typeof value.accepted==='boolean') trace.accepted=value.accepted;
@@ -202,15 +202,16 @@ function stockRunEvidence(before, after) {
   const tracking=before.percent!=null;
   const row=after.results?.[index];
   const matches=row?.number===number && after.round && after.round.number===after.resultRound?.number;
-  const retry=after.state==='pending' && !after.recovery && after.retry>0;
+  const slot=after.state==='pending' && after.capacity?.waiting && !after.recovery;
+  const retry=after.state==='pending' && !slot && !after.recovery && after.retry>0;
   const recheck=after.state==='pending' && (after.loginRecheck || after.readRetry>0);
-  const outcome=after.state==='review'?'review':after.state==='cancelled'?'cancelled':recheck?'recheck':after.recovery?'recover':retry?'retry':
+  const outcome=after.state==='review'?'review':after.state==='cancelled'?'cancelled':recheck?'recheck':after.recovery?'recover':slot?'slot':retry?'retry':
     matches && row.status?.includes('跳过')?(row.linkIssues?.length?'linkSkipped':'skipped'):after.percent!=null?'watching':
     tracking?'advanced':matches && row.status==='快麦已受理'?'accepted':undefined;
   return stockTrace({number,position:index+1,total:before.rules?.length,round:after.round?.number,
     linkIssues:matches && !tracking ? row.linkIssues : undefined,
     phase:tracking?'watch':after.recovery?'preflight':after.reviewStep||'submit',outcome,byProgress:before.byProgress,
-    minutes:before.minutes,readRetry:after.readRetry||before.readRetry,retry:retry?after.retry:before.retry,percent:matches?row.percent:null,
+    used:after.capacity?.used,limit:after.capacity?.limit,minutes:before.adaptive?undefined:before.minutes,readRetry:after.readRetry||before.readRetry,retry:retry?after.retry:before.retry,percent:matches?row.percent:null,
     accepted:matches && row.status==='快麦已受理'?true:undefined,
     nextAt:after.state==='pending' && (after.percent==null || recheck)?after.nextAt:null});
 }
@@ -860,6 +861,9 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
       ...(record.retry && !record.recovery && {reason:clean(record.message,300)}),
     } : null;
     const evidence = {state, current, result, counts, next};
+    if(record.adaptive && record.capacity){
+      evidence.capacity={limit:record.capacity.limit,used:record.capacity.used,waiting:!!record.capacity.waiting};
+    }
     if (state === 'review') {
       const rule = record.rules?.[record.index];
       const row = round && round.number === resultRound?.number
@@ -875,7 +879,7 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
         number:numberOrNull(rule?.number), position:Number.isSafeInteger(record.index)?record.index+1:null,
         ...(record.canResume && {canResume:true}), step, at:iso(record.reviewAt), startedAt:iso(record.ruleStartedAt),
         percent:numberOrNull(record.percent), reason:clean(reason,240),
-        mode:record.byProgress?'进度达 80% 继续':record.minutes?'固定间隔 '+record.minutes+' 分钟':null,
+        mode:record.adaptive?'自适应':record.byProgress?'进度达 80% 继续':record.minutes?'固定间隔 '+record.minutes+' 分钟':null,
       };
     }
     return evidence;

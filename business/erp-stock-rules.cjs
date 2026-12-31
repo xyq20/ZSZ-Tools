@@ -112,6 +112,7 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
       notifySchedule(status);
     },
   });
+  const autoHint='按所选顺序提交，快麦最多同时处理 5 条。任务满时等待空位，快麦限制收紧时自动减少并行数。';
   const describeRules = rules => rules.map(rule => `${rule.number}. ${rule.name}（优先级 ${rule.priority} · ${rule.created_at}）`).join('\n');
 
   return {
@@ -156,14 +157,14 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     async upload(numbers, value) {
       if (!catalog) throw Error('请先读取库存规则。');
       const selected = selectedRules(catalog.rules,numbers);
-      const minutes = value === 'progress' ? value : parseInterval(value);
+      const minutes = ['adaptive','progress'].includes(value) ? value : parseInterval(value);
       const prior = schedule.status();
       if (['pending','running','stopping'].includes(prior?.state)) throw Error('请先停止当前上传任务。');
       const warning=prior?.canResume?'将替换暂停的队列，从头上传，可能重复提交。若要续接，请取消并选择「继续跟进原任务」。\n\n':'';
       const confirmation = await dialog.showMessageBox(win, {
         type:'question', buttons:['取消','确认上传'], defaultId:0, cancelId:0,
         message:'按顺序上传所选的 ' + selected.length + ' 条规则？',
-        detail:warning+'快麦忙时每 5 分钟重试同一条，直至受理或手动停止。\n'+(minutes==='progress'
+        detail:warning+'快麦忙时每 5 分钟重试同一条，直至受理或手动停止。\n'+(minutes==='adaptive'? autoHint+'本次只执行一轮。\n\n'+describeRules(selected):minutes==='progress'
           ? '本次只执行一轮，第一条立即开始，当前任务达到 80% 后继续下一条。\n\n'+describeRules(selected)
           : '本次只执行一轮，第一条立即开始，之后每隔 ' + minutes + ' 分钟执行下一条。\n\n' + describeRules(selected)),
       });
@@ -208,14 +209,14 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
     async saveSchedule(numbers, value) {
       if (!catalog) throw Error('请先读取库存规则。');
       const rules = selectedRules(catalog.rules,numbers);
-      const minutes = value === 'progress' ? value : parseInterval(value);
+      const minutes = ['adaptive','progress'].includes(value) ? value : parseInterval(value);
       const prior=schedule.status();
       const replacing = prior?.state === 'pending';
       const result = await dialog.showMessageBox(win, {
         type:'question', buttons:['取消', '启用循环'], defaultId:0, cancelId:0,
-        message:minutes==='progress'?`按以下顺序循环上传 ${rules.length} 条规则？`:`每隔 ${minutes} 分钟上传一条，循环执行所选的 ${rules.length} 条规则？`,
+        message:minutes==='adaptive'?'自适应循环上传 '+rules.length+' 条规则？':minutes==='progress'?`按以下顺序循环上传 ${rules.length} 条规则？`:`每隔 ${minutes} 分钟上传一条，循环执行所选的 ${rules.length} 条规则？`,
         detail:[prior?.canResume?'将替换暂停的队列，从头上传，可能重复提交。若要续接，请取消并选择「继续跟进原任务」。':'',replacing ? '将替换当前任务，从第一条重新开始。' : '',
-          minutes==='progress'?'立即开始，当前任务达到 80% 即执行下一条，最后一条达到 80% 后回到第一条。':
+          minutes==='adaptive'?autoHint+'最后一条受理后回到第一条。':minutes==='progress'?'立即开始，当前任务达到 80% 即执行下一条，最后一条达到 80% 后回到第一条。':
           '第一条立即开始，最后一条之后按相同间隔回到第一条，直到停止。',
           '快麦任务忙时每 5 分钟重试当前规则，直至受理或停止。请保持电脑唤醒、工具箱运行及快麦登录。', describeRules(rules)].filter(Boolean).join('\n\n'),
       });

@@ -698,10 +698,14 @@ def task_snapshot(page):
     return snapshot
 
 
-def matches_task(row, name, snapshot):
-    return (row.get("module") == 0 and row.get("staffName") in snapshot["staff"]
+def matches_rule_task(row, name):
+    return (row.get("module") == 0
             and re.fullmatch(r"根据规则\s+" + re.escape(name) + r"\s+(?:条件|勾选)上传库存",
                              (row.get("content") or "").strip()) is not None)
+
+
+def matches_task(row, name, snapshot):
+    return row.get("staffName") in snapshot["staff"] and matches_rule_task(row, name)
 
 
 class ProgressPending(RuntimeError):
@@ -918,7 +922,7 @@ def remaining_rows(selected, start):
     return [{"number": number, "status": "未处理"} for number, _ in selected[start:]]
 
 
-def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, expected_catalog=None, on_row=None, track=False, trace=lambda *_: None):
+def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, expected_catalog=None, on_row=None, track=False, trace=lambda *_: None, blocked=None):
     page = panel.page
     success = page.locator(".el-message--success:visible").get_by_text("操作成功", exact=True)
     capacity_alert = page.get_by_role("dialog").filter(
@@ -973,9 +977,20 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
                 status = "已核对并取消"
             else:
                 if track:
-                    before = task_snapshot(page)
+                    try:
+                        before = task_snapshot(page)
+                    except (Error, TaskReadError) as exc:
+                        if blocked:
+                            raise PreflightError("CAPACITY_READ", "提交前容量复核失败 · " + task_error_detail(exc)) from exc
+                        raise
                     if account_fingerprint(before["account"]) != expected_session:
                         raise RuntimeError("提交前快麦账号已变化。")
+                    if blocked and blocked(before):
+                        dialog.get_by_role("button", name="取消", exact=True).click(timeout=5000)
+                        expect(dialog).to_be_hidden()
+                        check_request()
+                        return {"complete": False, "waiting": True,
+                                "rows": [{"number": number, "status": "等待空位"}]}
                 check_request()
                 confirmation_started = True
                 trace("准备点击确定")

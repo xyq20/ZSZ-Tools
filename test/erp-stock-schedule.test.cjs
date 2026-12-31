@@ -604,3 +604,129 @@ test('no retry on conflicting evidence, no extra round after startup failure, st
  s.cancel();
  assert.equal(createErpStockSchedule(options).isDue(),false);
 });
+
+test('adaptive fills five, observes other operators, survives restart and never bypasses the next rule',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'stock-slots-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const chosen=[18,1,7,3,5,17].map(number=>({...rules[0],name:'规则'+number,number}));
+ let clock=start, serial=0, external=0;
+ const live=new Set(),accepted=[];
+ const options={file:path.join(root,'s.json'),now:()=>clock,notify:()=>{},execute:async job=>{
+  assert.equal(job.track,true);
+  const number=job.numbers[0];
+  const active=job.capacity.jobs.filter(task=>live.has(task.id));
+  const capacity={live:active.map(j=>j.id),used:active.length+external,duplicate:active.some(j=>j.number===number)};
+  if(capacity.duplicate||capacity.used>=job.capacity.limit)return {capacity,waiting:true,complete:false,rows:[{number,status:'等待空位'}]};
+  live.add(++serial);
+  accepted.push(number);
+  assert.ok(live.size+external<=5);
+  return {capacity,complete:true,rows:[{number,status:'快麦已受理'}],
+   task:{id:serial,host:'erp5.superboss.cc',opTime:clock,percent:0}};
+ }};
+ let s=createErpStockSchedule(options);
+ s.schedule('adaptive',chosen,'catalog','account');
+ for(let i=1;i<=5;i++){
+  const state=await s.runDue();
+  assert.equal(state.capacity.used,i);
+  assert.equal(state.round.number,1);
+  clock=state.nextAt;
+  s=createErpStockSchedule(options);
+ }
+ assert.deepEqual(accepted,[18,1,7,3,5]);
+ const full=await s.runDue();
+ assert.equal(full.index,5);
+ assert.equal(full.nextAt,clock+15000);
+ live.delete(3);
+ external=1;
+ clock=full.nextAt;
+ assert.equal((await s.runDue()).capacity.waiting,true);
+ external=0;
+ clock=s.status().nextAt;
+ const wrap=await s.runDue();
+ assert.deepEqual(accepted,[18,1,7,3,5,17]);
+ assert.equal(wrap.index,0);
+ live.delete(2);
+ clock=wrap.nextAt;
+ for(let i=0;i<2;i++){
+  s=createErpStockSchedule(options);
+  const wait=await s.runDue();
+  assert.equal(wait.round.number,2);
+  assert.match(wait.message,/同名/);
+  clock=wait.nextAt;
+ }
+ live.delete(1);
+ assert.equal((await s.runDue()).index,1);
+ assert.deepEqual(accepted,[18,1,7,3,5,17,18]);
+ assert.throws(()=>s.updateInterval(10),/调整/);
+ s.cancel();
+ assert.equal(createErpStockSchedule(options).isDue(),false);
+});
+
+test('adaptive backs off on 20030013, probes later and respects the approved single batch',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'stock-limits-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ let clock=start, busy=true;
+ const offers=[];
+ const options={file:path.join(root,'s.json'),now:()=>clock,notify:()=>{},execute:async job=>{
+  offers.push([job.numbers[0],job.capacity.limit]);
+  const capacity={used:1,live:[],duplicate:false};
+  if(busy)return {capacity,complete:false,rows:[{number:2,status:'等待重试'}],retry:{number:2,code:'20030013'}};
+  if(job.capacity.limit===1)return {capacity,complete:false,waiting:true,rows:[{number:2,status:'等待空位'}]};
+  return {capacity,complete:true,rows:[{number:2,status:'快麦已受理'}],
+   task:{id:91,opTime:clock,host:'erp4.superboss.cc',percent:1}};
+ }};
+ let s=createErpStockSchedule(options);
+ s.schedule('adaptive',rules,'catalog','account','once');
+ const first=await s.runDue();
+ assert.equal(first.capacity.limit,1);
+ assert.equal(first.nextAt,start+5*minute);
+ busy=false;
+ clock=first.nextAt;
+ s=createErpStockSchedule(options);
+ assert.equal((await s.runDue()).capacity.waiting,true);
+ clock=start+30*minute;
+ const final=await s.runDue();
+ assert.equal(final.state,'completed');
+ assert.equal(final.round.number,1);
+ assert.equal(s.isDue(),false);
+ assert.deepEqual(offers,[[2,5],[2,1],[2,2]]);
+});
+
+test('adaptive follows 5 -> 1 -> 5 while maintaining order through simulated multi-hour restarts',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'stock-changing-limits-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ let clock=start, serial=0, rejected=0, returnedToFive=false, peak=0;
+ const selected=Array.from({length:11},(_,i)=>({...rules[0],number:i+1,name:'规则 '+(i+1)}));
+ const live=new Map();
+ const options={file:path.join(root,'s.json'),now:()=>clock,notify:()=>{},execute:async job=>{
+  const age=clock-start;
+  const limit=age<8*minute||age>=38*minute?5:1;
+  for(const [id,row] of live)if(row.end<=clock)live.delete(id);
+  const number=job.numbers[0];
+  assert.equal(number,serial%11+1);
+  const capacity={live:[...live.keys()],used:live.size,duplicate:[...live.values()].some(row=>row.number===number)};
+  if(live.size>=job.capacity.limit||capacity.duplicate)
+   return {capacity,waiting:true,complete:false,rows:[{number,status:'等待空位'}]};
+  if(live.size>=limit){
+   rejected++;
+   return {capacity,complete:false,rows:[{number,status:'等待重试'}],retry:{code:'20030013',number}};
+  }
+  live.set(++serial,{number,end:clock+(1+serial%5)*minute});
+  peak=Math.max(live.size,peak);
+  if(age>=38*minute && live.size===5)returnedToFive=true;
+  return {capacity,complete:true,rows:[{number,status:'快麦已受理'}],
+    task:{id:serial,opTime:clock,host:'erp1.superboss.cc',percent:0}};
+ }};
+ let s=createErpStockSchedule(options);
+ s.schedule('adaptive',selected,'catalog','account');
+ for(let i=0;i<2000&&clock-start<210*minute;i++){
+  if(i%31===0)s=createErpStockSchedule(options);
+  const next=await s.runDue();
+  assert.equal(next.state,'pending');
+  clock=Math.max(clock+5000,next.nextAt);
+ }
+ assert.equal(peak,5);
+ assert.ok(rejected>0 && rejected<10);
+ assert.ok(returnedToFive);
+ assert.ok(serial>100);
+});

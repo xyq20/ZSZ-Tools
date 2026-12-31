@@ -248,6 +248,7 @@ function setupDiagnostics({tools,request,toast}) {
     const lines=[];
     const label = {pending:'等待执行',running:'执行中',stopping:'即将停止',review:'待核对',cancelled:'已停止',completed:'已完成',invalid:'记录异常'};
     lines.push('库存规则循环 · '+(label[stock.state]||'待确认'));
+    if(stock.capacity)lines.push('自适应 · 最近占用 '+stock.capacity.used+' 条 · 上限 '+stock.capacity.limit+' 条'+(stock.capacity.waiting?' · 等待空位':''));
     if (stock.review) {
       const review=stock.review;
       const phase={watch:'跟进已受理任务',bind:'关联已受理任务',preflight:'提交前检查',submit:'提交及核对'}[review.step];
@@ -302,12 +303,12 @@ function setupDiagnostics({tools,request,toast}) {
 
   function eventText(row,details=false) {
     const trace=row.stock;
-    const outcome={recover:'未提交，等待复查',recheck:'等待重查原任务',retry:'快麦忙，等待重试',accepted:'快麦已受理',watching:'已受理，跟进中',advanced:'已达到继续条件',
+    const outcome={slot:'等待空位',recover:'未提交，等待复查',recheck:'等待重查原任务',retry:'快麦忙，等待重试',accepted:'快麦已受理',watching:'已受理，跟进中',advanced:'已达到继续条件',
       linkSkipped:'确认框超时，未提交，本轮跳过',skipped:'快麦忙，本轮跳过',review:'暂停待核对',cancelled:'已停止'}[trace?.outcome];
     const phase={preflight:'提交前检查',submit:'提交',bind:'关联任务',watch:'跟进进度'}[trace?.phase];
     const line=[format(row.at),outcome||(row.ok?'已返回':'失败'),row.action,Number.isFinite(row.ms)&&row.ms+' ms',
       trace?.round&&'第 '+trace.round+' 轮',trace?.position&&'队列 '+trace.position+'/'+trace.total,
-      trace?.number&&'规则 #'+trace.number,phase,trace?.byProgress?'80% 模式':trace?.minutes&&trace.minutes+' 分钟间隔',
+      trace?.number&&'规则 #'+trace.number,phase,trace?.limit?'自适应 · 占用 '+trace.used+' / '+trace.limit:trace?.byProgress?'80% 模式':trace?.minutes&&trace.minutes+' 分钟间隔',
       trace?.linkIssues?.length&&'打开确认框 '+trace.linkIssues.join(' → '),
       trace?.readRetry&&'进度重查 '+trace.readRetry,trace?.retry&&'重试 '+trace.retry,trace?.percent!=null&&trace.percent+'%',trace?.nextAt&&'下次 '+format(trace.nextAt),
       trace?.accepted&&['review','cancelled','recheck'].includes(trace.outcome)&&'快麦已受理',row.code&&'错误码 '+row.code].filter(Boolean);

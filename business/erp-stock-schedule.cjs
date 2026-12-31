@@ -6,6 +6,7 @@ const READ_RETRY_MINUTES = [1, 3, 5];
 const RETRY_MS = 5 * 60_000;
 const CHROME_DELAYS = [15,30,60];
 const RECOVERY = {
+  CAPACITY_READ:[15,30,60],
   CHROME_START:CHROME_DELAYS, CHROME_TIMEOUT:CHROME_DELAYS, CHROME_LOCK:CHROME_DELAYS,
   CHROME_MISSING:[], CHROME_DENIED:[], ACCOUNT_LOGIN:[60], ACCOUNT_READ:[60], ACCOUNT_DENIED:[],
 };
@@ -31,6 +32,26 @@ function validTask(task) {
   return Number.isSafeInteger(task?.id) && task.id > 0 && validTime(task.opTime) &&
     typeof task.host === 'string' && /^(?:vip)?erp[a-z]?[0-9]*\.superboss\.cc$/.test(task.host) &&
     Number.isFinite(task.percent) && task.percent >= 0 && task.percent <= 100;
+}
+
+const MAX_ACTIVE=5;
+const CAPACITY_POLL_MS=15_000;
+const PROBE_DELAY_MS=30*60_000;
+const validLimit=value=>Number.isInteger(value)&&value>=1&&value<=MAX_ACTIVE;
+function validatePool(pool,rules) {
+  return validLimit(pool.limit) && validTime(pool.probeAt) && Array.isArray(pool.jobs) &&
+    pool.jobs.length<=MAX_ACTIVE && new Set(pool.jobs.map(j=>j.id)).size===pool.jobs.length &&
+    pool.jobs.every(j=>validTask(j)&&rules.some(r=>r.number===j.number));
+}
+
+// Only one browser submits at a time. The server runs the accepted tasks concurrently.
+function reconcile(pool,view) {
+  if(!Number.isSafeInteger(view?.used)||view.used<0||!Array.isArray(view.live)||
+    typeof view.duplicate!=='boolean'||view.live.length>view.used||
+    new Set(view.live).size!==view.live.length||view.live.some(id=>!pool.jobs.some(j=>j.id===id))){
+    throw Error('快麦并行任务信息无效，请核对任务中心。');
+  }
+  return {...pool,jobs:pool.jobs.filter(j=>view.live.includes(j.id)),used:view.used,waiting:false};
 }
 
 function createErpStockSchedule({file, execute, notify, now = Date.now, watch, stopWatch}) {
@@ -60,6 +81,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       throw Error('Invalid schedule');
     }
     parseInterval(saved.minutes);
+    if(saved.adaptive && (saved.byProgress||saved.task||!validatePool(saved.pool,saved.rules)))throw Error('Invalid pool');
     if (saved.task && (!saved.byProgress || saved.retry || !validTask(saved.task) ||
         saved.results?.[saved.index]?.number !== saved.rules[saved.index].number ||
         saved.results[saved.index].status !== '快麦已受理')) throw Error('Invalid task');
@@ -72,7 +94,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
         ![saved.recovery.chrome,saved.recovery.account].every(n=>Number.isSafeInteger(n)&&n>=0) ||
         saved.results?.[saved.index]?.number!==saved.rules[saved.index].number ||
         saved.results[saved.index].status!=='未提交')) throw Error('Invalid recovery');
-    if ((saved.state === 'pending' && (saved.index || saved.retry || saved.recovery)) || saved.task) {
+    if ((saved.state === 'pending' && (saved.index || saved.retry || saved.recovery || saved.pool?.waiting)) || saved.task) {
       if (!validRound(saved.round) ||
           !validTime(saved.ruleStartedAt) || saved.resultRound?.number !== saved.round.number ||
           !saved.rules.slice(0,saved.index).every((rule,i) =>
@@ -104,6 +126,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     const {mode, index, retry} = plan;
     return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry,
       ...(plan.loginCheck==='pending' && state==='pending' && {loginRecheck:true}),
+      ...(plan.adaptive && {adaptive:true,capacity:{used:plan.pool.used,limit:plan.pool.limit,waiting:plan.pool.waiting}}),
       ...(plan.recovery && {recovery:plan.recovery}),
       ...(canResume() && {canResume:true}), ...(plan.readRetry && {readRetry:plan.readRetry}),
       byProgress:plan.byProgress, percent:plan.task?.percent, reviewAt:plan.reviewAt,
@@ -148,6 +171,16 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     });
     const next = {...active, results, resultRound:{...round, finishedAt}, retry:0};
     delete next.recovery;
+    if(active.adaptive && result.capacity)next.pool=reconcile(active.pool,result.capacity);
+    if(result.waiting){
+      if(!active.adaptive || !result.capacity || result.task || result.preflight || result.retry || result.complete!==false ||
+          row.status!=='等待空位'||(!result.capacity.duplicate && next.pool.used<next.pool.limit))throw Error('空位检查结果冲突。');
+      if(stopping)return {...next,state:'cancelled',message:'已停止等待，当前规则未提交。'};
+      next.pool.waiting=true;
+      const reason=result.capacity.duplicate?'同名规则仍在执行':'并行任务已满';
+      return {...next,state:'pending',retry:active.retry,nextAt:finishedAt+CAPACITY_POLL_MS,
+        message:reason+'，15 秒后重新查询，不重复提交。'};
+    }
     if (result.preflight) {
       if (!Object.hasOwn(RECOVERY,result.preflight) || result.complete!==false || result.retry ||
           result.task || result.linkTimeout || row.status!=='未提交') {
@@ -184,6 +217,11 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
         results[index] = {number, status:'未提交'};
         return {...next, state:'cancelled', message:'已停止上传。'};
       }
+      if(active.adaptive){
+        // The ERP has explicitly refused this submission. Remember the observed lower ceiling.
+        next.pool.limit=Math.max(1,Math.min(next.pool.limit-1,result.capacity?.used||1));
+        next.pool.probeAt=finishedAt+PROBE_DELAY_MS;
+      }
       const attempt = active.retry + 1;
       return {...next, state:'pending', retry:attempt, nextAt:finishedAt + RETRY_MS,
         message:busyMessage(attempt)+(result.busyDetail||'')};
@@ -191,6 +229,17 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       return {...next, state:'review',reviewStep:row.status==='快麦已受理'?'bind':'submit', message:result.error || '上传结果待核实，请到快麦核对。'};
     }
     if (stopping) return {...next, state:'cancelled', message:'本条已受理，已停止上传。'};
+    if(active.adaptive){
+      if(!result.capacity || !validTask(result.task) || result.capacity.duplicate || next.pool.used>=next.pool.limit ||
+          next.pool.jobs.some(j=>j.id===result.task.id||j.number===number)){
+        return {...next,state:'review',reviewStep:'bind',message:'已受理，未能核实并行任务，请在快麦核对。'};
+      }
+      next.pool.jobs.push({...result.task,number});
+      next.pool.used++;
+      const advanced=advance(next,finishedAt);
+      if(advanced.state==='pending' && next.pool.used>=next.pool.limit)advanced.nextAt=finishedAt+CAPACITY_POLL_MS;
+      return advanced;
+    }
     if (active.byProgress && !result.retry) {
       if (!validTask(result.task)) return {...next,state:'review',reviewStep:'bind',message:'已受理，未能定位快麦任务，请核对。'};
       results[index] = {...row,percent:result.task.percent};
@@ -210,7 +259,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       return {...next, state:'completed', message:summary || '本批规则均已受理。'};
     }
     // Anchor to the actual start of each rule. Skip missed slots instead of catching up in a burst.
-    const nextAt = next.byProgress ? finishedAt : nextRun(next.minutes,next.ruleStartedAt,finishedAt);
+    const nextAt = next.byProgress || next.adaptive ? finishedAt : nextRun(next.minutes,next.ruleStartedAt,finishedAt);
     return {...next, state:'pending', index:last ? 0 : index + 1, nextAt,
       message:summary || (last ? '本轮规则均已受理。' : '')};
   }
@@ -274,10 +323,13 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       watchDone = checkTask();
       return watchDone;
     }
-    const startRound = plan.index === 0 && !plan.retry && !plan.recovery;
+    const startRound = plan.index === 0 && !plan.retry && !plan.recovery && !plan.pool?.waiting;
     const round = startRound ? {number:(plan.round?.number ?? 0) + 1, startedAt:instant} : plan.round;
     const active = {...plan, round, ruleStartedAt:instant,
       state:'running', message:'正在核对快麦会话和规则清单。'};
+    if(active.adaptive && active.pool.limit<MAX_ACTIVE && instant>=active.pool.probeAt){
+      active.pool={...active.pool,limit:active.pool.limit+1,probeAt:instant+PROBE_DELAY_MS};
+    }
     try {
       save(active);
     } catch (error) {
@@ -289,7 +341,8 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     try {
       const result = await execute({
         action:'upload', numbers:[active.rules[active.index].number],
-        fingerprint:active.fingerprint, session:active.session, ...(active.byProgress ? {track:true} : {}),
+        fingerprint:active.fingerprint, session:active.session, ...(active.byProgress || active.adaptive ? {track:true} : {}),
+        ...(active.adaptive && {capacity:{limit:active.pool.limit,jobs:active.pool.jobs}}),
       }, {done:active.index,total:active.rules.length});
       final = afterRule(active, result);
     } catch (error) {
@@ -314,8 +367,10 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       if (['running','stopping'].includes(plan?.state)) throw Error('当前规则正在执行。');
       if (checking || (plan?.state === 'pending' && plan.task)) throw Error('请先停止当前任务监控。');
       const byProgress = value === 'progress';
-      const minutes = byProgress ? 10 : parseInterval(value);
+      const adaptive=value==='adaptive';
+      const minutes = byProgress || adaptive ? 10 : parseInterval(value);
       return save({version:2, mode, minutes, byProgress, index:0, retry:0, state:'pending',
+        ...(adaptive && {adaptive:true,pool:{limit:MAX_ACTIVE,jobs:[],used:0,probeAt:0,waiting:false}}),
         nextAt:now(), rules, fingerprint, session});
     },
     resume(fingerprint,session) {
@@ -323,11 +378,12 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       if (!session || !fingerprint || session!==plan.session || fingerprint!==plan.fingerprint)
         throw Error('快麦账号或规则清单已变化，请核对原任务。');
       return save({...plan,state:'pending',nextAt:now(),readRetry:0,readPaused:false,
-        ...(plan.recovery && {recovery:{code:plan.recovery.code,chrome:0,account:0}}),
+        ...(plan.adaptive && {adaptive:true,capacity:{used:plan.pool.used,limit:plan.pool.limit,waiting:plan.pool.waiting}}),
+      ...(plan.recovery && {recovery:{code:plan.recovery.code,chrome:0,account:0}}),
         reviewStep:undefined,reviewAt:undefined,message:''});
     },
     updateInterval(value) {
-      if (plan?.state !== 'pending' || plan.byProgress) throw Error('当前没有可调整的上传任务。');
+      if (plan?.state !== 'pending' || plan.byProgress || plan.adaptive) throw Error('当前没有可调整的上传任务。');
       const minutes = parseInterval(value);
       if (minutes === plan.minutes) return status();
       const nextAt = !plan.retry && !plan.recovery && validTime(plan.ruleStartedAt) ? Math.max(now(),plan.ruleStartedAt + minutes * 60_000) : plan.nextAt;
