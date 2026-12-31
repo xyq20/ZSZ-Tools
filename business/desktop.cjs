@@ -6,7 +6,7 @@ const {createMonthlyTool}=require('./monthly.cjs');
 const {requestInErpPage,validatePayload,waitForPage}=require('./erp-page.cjs');
 const {SCM_ORIGIN}=require('./kuaimai-origins.cjs');
 const {restoreWindow,bindLoginWindow}=require('./windows.cjs');
-const {AsyncLocalStorage}=require('node:async_hooks');
+const ops=require('./ops-trace.cjs');
 const {stockRunEvidence,toolOf,createRedactor,createActivity,createDiagnostics,registerReadOnly,erpPageEvidence}=require('./diagnostics.cjs');
 function setupBusiness(win,app){
  let selected=null,priceResult=null,reportResult=null,busy=false,updateLocked=false;const loginWindows=new Map();
@@ -22,15 +22,17 @@ function setupBusiness(win,app){
    const step=redact(message,180);
    if(task.step!==step){
     task.step=step;
+    task.mark(tool==='erp-stock-rules'?step.split(' · ')[0]:step);
     if(running?.tool===tool && running.action===task.action)running.step=step;
     if(tool!=='erp-stock-rules')task.trail=[...(task.trail||[]),step].slice(-4);
    }
   }
   if(!win.isDestroyed())win.webContents.send('business-progress',{tool,message,batch});
  };
- const requestContext=new AsyncLocalStorage();
+ const requestContext=ops.context;
  const redact=createRedactor({home:app.getPath('home')});
- const activity=createActivity({version:app.getVersion(),directory:path.join(app.getPath('userData'),'logs'),redact});
+ const activity=createActivity({capture:tool=>ops.pageState(win,tool),version:app.getVersion(),directory:path.join(app.getPath('userData'),'logs'),redact});
+ const startTask=(tool,action)=>ops.begin(tool,action,redact,activity.checkpoint);
  let running=null;
  function reportRunning(value){
   running=value;
@@ -43,12 +45,14 @@ function setupBusiness(win,app){
   return loginReady;
  }
  async function request(tool,route,body){
+  ops.mark('准备快麦查询 '+route.split('?')[0]);
   await ensureLoginReady();
   await new Promise(r=>setTimeout(r,tool==='price'?150:tool==='monthly'?1800:0));
   if(tool==='monthly'||tool==='report')return requestInErpPage(await loginWindow(tool,false),route,body);
   const origin=await waitForPage(await loginWindow('price',false),SCM_ORIGIN);
   const headers={'Content-Type':'application/json','Origin':origin,'Referer':origin+'/'};
   const response=await sessions[tool].fetch(origin+route,{credentials:'include',method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.timeout(45000)});
+  ops.mark('快麦通 HTTP '+response.status);
   if(!response.ok)throw Error(`接口 HTTP ${response.status}，请确认登录和权限`);
   let payload;try{payload=await response.json();}catch{throw Error('未返回有效数据，请先登录对应快麦账号');}
   return validatePayload(payload);
@@ -59,7 +63,7 @@ function setupBusiness(win,app){
    if(event.sender!==win.webContents)throw Error('非法调用来源');
    const tool=action==='login'&&Object.hasOwn(origins,args[0])?args[0]:toolOf(action);
    const started=Date.now();
-   const task={action,tool};
+   const task=startTask(tool,action);
    try{
     if(updateLocked)throw Error('正在准备重启更新，请稍候');
     const data=await requestContext.run(task,()=>fn(...args));
@@ -67,15 +71,20 @@ function setupBusiness(win,app){
       ? stockRunEvidence({...data.schedule,index:0,percent:undefined},data.schedule) : null;
     const linkSkipped=stock?.outcome==='linkSkipped';
     const incompleteStockBatch=tool==='erp-stock-rules'&&
-      ((data?.complete===false&&!data.cancelled)||data?.schedule?.state==='review'||linkSkipped);
+      ((data?.complete===false&&!data.cancelled)||data?.schedule?.state==='review'||data?.schedule?.recovery||linkSkipped);
+    const failedCount=Number.isSafeInteger(data?.summary?.failed)?data.summary.failed:0;
+    const partial=failedCount>0||['no_success','failed','blocked','unknown','completed_with_exceptions'].includes(data?.status);
+    if(partial)task.mark('返回状态 '+(data.status||'部分失败')+' · 失败 '+failedCount+' 条');
     const uncertain = action==='taobao-reminders-run-now' && data?.message?.includes('发送结果未知');
-    activity.record({action,tool,ok:!incompleteStockBatch&&!uncertain,ms:Date.now()-started,
+    activity.record({...task,ok:!incompleteStockBatch&&!uncertain&&!partial,ms:Date.now()-started,
+     ...(partial&&{error:data.message||data.summary?.failures?.[0]?.reason||'存在未完成的项目，请核对本批结果。'}),
+     ...(stock?.outcome==='retry'&&{error:data.schedule.message}),
      ...(uncertain&&{error:'巡检已完成，部分飞书消息发送结果未知，请核对群消息。'}),
-     erpPage:task.erpPage,stock,code:linkSkipped?'LINK_TIMEOUT':undefined,
+     erpPage:task.erpPage,stock,code:data?.schedule?.recovery?.code || (linkSkipped?'LINK_TIMEOUT':data?.schedule?.retry?'20030013':undefined),
      ...(incompleteStockBatch&&{step:task.step,error:data.error||data.schedule?.message||'库存规则批次未完成。'})});
     return {ok:true,data};
    }catch(error){
-    activity.record({...task,ok:false,ms:Date.now()-started,code:error.code,stack:error.stack,error:error.message});
+    activity.record({...task,ok:false,ms:Date.now()-started,code:error.code,kind:error.name,stack:error.stack,error:error.message});
     return {ok:false,error:error.message};
    }
   });
@@ -83,12 +92,12 @@ function setupBusiness(win,app){
  async function exclusive(fn,context=requestContext.getStore()){
   if(busy)throw Error('已有任务正在执行，请等待完成');
   busy=true;
-  reportRunning({...context,since:Date.now()});
+  reportRunning({tool:context?.tool,action:context?.action,since:Date.now(),step:context?.step});
   try{return await fn();}
   finally{busy=false;reportRunning(null);}
  }
  async function runReminder(fn){
-  const context={tool:'taobao-reminders',action:'taobao-reminders-scheduled'};
+  const context=startTask('taobao-reminders','taobao-reminders-scheduled');
   const started=Date.now();
   try{
    const result=await requestContext.run(context,()=>exclusive(fn,context));
@@ -97,7 +106,7 @@ function setupBusiness(win,app){
     ...(uncertain&&{error:'巡检已完成，部分飞书消息发送结果未知，请核对群消息。'})});
    return result;
   }
-  catch(error){activity.record({...context,ok:false,ms:Date.now()-started,code:error.code,stack:error.stack,error:error.message});throw error;}
+  catch(error){activity.record({...context,ok:false,ms:Date.now()-started,code:error.code,kind:error.name,stack:error.stack,error:error.message});throw error;}
  }
  async function loginWindow(tool,show=true){
   await ensureLoginReady();
@@ -139,6 +148,7 @@ function setupBusiness(win,app){
    const page=erpPageEvidence(erpPage);
    if(!page||task?.tool!=='erp-stock-rules')return;
    task.erpPage=page;
+   task.mark([page.host,page.stage,page.listStatus&&'HTTP '+page.listStatus,page.loginReuse].filter(Boolean).join(' · '));
    if(running?.tool===task.tool&&running.action===task.action)running.erpPage=page;
   },
   notifySchedule:schedule=>progress('erp-stock-rules',schedule.message||'',{schedule})
@@ -153,24 +163,25 @@ function setupBusiness(win,app){
  const stockScheduleContext={tool:'erp-stock-rules',action:'erp-stock-rules-scheduled'};
  const stockScheduleTimer=setInterval(()=>{
   if(busy||updateLocked||!erpStockRules.scheduleDue())return;
-  const task={...stockScheduleContext};
+  const task=startTask(stockScheduleContext.tool,stockScheduleContext.action);
   const started=Date.now();
   // Reading task progress does not reserve the desktop's global business lock.
   const before=erpStockRules.scheduleStatus();
   const tracking=before?.percent!=null;
+  task.mark('第 '+(before.index+1)+' 条 · 规则 #'+before.rules[before.index].number+(tracking?' · 跟进':' · 提交'));
   void requestContext.run(task,()=>tracking ? erpStockRules.runScheduled() : exclusive(erpStockRules.runScheduled)).then(status=>{
    if(!status)return;
    const stock=stockRunEvidence(before,status);
    const linkSkipped=stock?.outcome==='linkSkipped';
-   const ok=status.state!=='review' && !status.loginRecheck && !status.readRetry && !linkSkipped;
+   const ok=status.state!=='review' && !status.recovery && !status.loginRecheck && !status.readRetry && !linkSkipped;
    const busyResponse=['retry','skipped'].includes(stock?.outcome);
    let reason=status.message||'';
    for(const rule of before?.rules||[])if(rule.name)reason=reason.replaceAll(rule.name,'[规则]');
    activity.record({...task,stock,ok,step:undefined,ms:Date.now()-started,
-    code:linkSkipped?'LINK_TIMEOUT':busyResponse?'20030013':undefined,error:ok?undefined:reason});
+    code:status.recovery?.code || (linkSkipped?'LINK_TIMEOUT':busyResponse?'20030013':undefined),error:ok&&!busyResponse?undefined:reason});
   }).catch(error=>{
    activity.record({...task,stock:stockRunEvidence(before,erpStockRules.scheduleStatus()),
-    ok:false,ms:Date.now()-started,code:error.code,stack:error.stack,error:error.message});
+    ok:false,ms:Date.now()-started,code:error.code,kind:error.name,stack:error.stack,error:error.message});
    progress('erp-stock-rules','定时记录无法保存，上传已停止。');
   });
  },1000);
@@ -200,6 +211,7 @@ function setupBusiness(win,app){
  const sycm=require('./sycm.cjs').createSycmTool({app,win,dialog,shell:require('electron').shell,progress:message=>progress('sycm',message)});
  for(const method of ['choose','login','start','resume','results'])handle('business-sycm-'+method,(...args)=>exclusive(()=>sycm[method](...args)));
  const diagnostics=createDiagnostics({app,safeStorage,sessions,passiveCredentials:process.platform==='darwin',ensureLoginReady,reminders,getRunning:()=>running,stockSchedule:erpStockRules.scheduleStatus,activity,redact});
+ require('./ops-export.cjs').register({ipcMain,win,dialog,diagnostics,activity,redact});
  registerReadOnly({ipcMain,win,redact},'business-ops-snapshot',diagnostics.snapshot);
  registerReadOnly({ipcMain,win,redact},'business-task-state',()=>running);
  win.on('close',e=>{if(busy){e.preventDefault();dialog.showMessageBox(win,{message:'任务正在执行，请完成后再关闭工具箱。'});}});

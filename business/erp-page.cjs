@@ -2,6 +2,7 @@ const {ERP_ORIGIN,SCM_ORIGIN,serviceOrigin}=require('./kuaimai-origins.cjs');
 const erpOrigin=url=>serviceOrigin(url,ERP_ORIGIN);
 function validatePayload(payload,form=false){
  if(!payload||typeof payload!=='object')throw Error('未返回有效数据，请先登录对应快麦账号');
+ if(Number.isSafeInteger(payload.result))require('./ops-trace.cjs').mark('快麦业务码 '+payload.result);
  if(payload.result===901)throw Error('登录已过期，请重新登录后查询');
  if(payload.result!==1&&!(form&&payload.suc===true))throw Error('查询未成功：'+String(payload.message||payload.msg||payload.errorMsg||'接口未返回成功状态，请稍后重试').slice(0,160));
  return payload;
@@ -37,6 +38,7 @@ async function requestInErpPage(win,route,body){
   let payload;try{payload=await response.json();}catch{throw Error('未返回有效数据，请先登录快麦 ERP');}
   return {ok:response.ok,status:response.status,retryAfterMs:Number(response.headers.get('Retry-After')||0)*1000,payload};
  })()`,true);
+ require('./ops-trace.cjs').mark(route+' · HTTP '+result.status);
  if(!result.ok)throw Object.assign(Error(`接口 HTTP ${result.status}，请确认登录后重试`),{status:result.status,retryAfterMs:result.retryAfterMs});
  return validatePayload(result.payload,form);
 }

@@ -4,12 +4,15 @@ const path = require('node:path');
 const STATES = ['pending', 'running', 'stopping', 'review', 'cancelled', 'completed'];
 const READ_RETRY_MINUTES = [1, 3, 5];
 const RETRY_MS = 5 * 60_000;
-const MAX_RETRIES = 5;
+const CHROME_DELAYS = [15,30,60];
+const RECOVERY = {
+  CHROME_START:CHROME_DELAYS, CHROME_TIMEOUT:CHROME_DELAYS, CHROME_LOCK:CHROME_DELAYS,
+  CHROME_MISSING:[], CHROME_DENIED:[], ACCOUNT_LOGIN:[60], ACCOUNT_READ:[60], ACCOUNT_DENIED:[],
+};
 const LINK_SKIPPED = '确认框超时，未提交，本轮跳过';
-const SKIPPED = `重试 ${MAX_RETRIES} 次仍未受理，本轮跳过`;
 // Saved rounds keep the wording of the limit they were skipped under.
 const isSkipped = status => status === LINK_SKIPPED || /^重试.+次仍未受理，本轮跳过$/.test(status);
-const busyMessage = attempt => `快麦任务忙，5 分钟后重试当前规则（第 ${attempt}/${MAX_RETRIES} 次）。`;
+const busyMessage = attempt => `快麦任务忙，5 分钟后重试当前规则（第 ${attempt} 次，直至受理或手动停止）。`;
 const validTime = value => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime());
 const validRound = value => Number.isSafeInteger(value?.number) && value.number >= 1 && validTime(value.startedAt);
 
@@ -50,7 +53,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
         (saved.results !== undefined && !Array.isArray(saved.results)) ||
         typeof saved.fingerprint !== 'string' || typeof saved.session !== 'string' ||
         !Array.isArray(saved.rules) || !saved.rules.length || saved.index >= saved.rules.length ||
-        !Number.isInteger(saved.retry) || saved.retry < 0 || saved.retry > MAX_RETRIES ||
+        !Number.isSafeInteger(saved.retry) || saved.retry < 0 ||
         saved.rules.some(rule => !Number.isSafeInteger(rule.number) || rule.number < 1 ||
           typeof rule.name !== 'string' || typeof rule.created_at !== 'string') ||
         new Set(saved.rules.map(rule => rule.number)).size !== saved.rules.length) {
@@ -65,7 +68,11 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     }
     if (saved.readRetry != null && (!Number.isInteger(saved.readRetry) || saved.readRetry < 0 ||
         saved.readRetry > READ_RETRY_MINUTES.length || (saved.readRetry && !saved.task))) throw Error('Invalid read retry');
-    if ((saved.state === 'pending' && (saved.index || saved.retry)) || saved.task) {
+    if (saved.recovery && (saved.task || !Object.hasOwn(RECOVERY,saved.recovery.code) ||
+        ![saved.recovery.chrome,saved.recovery.account].every(n=>Number.isSafeInteger(n)&&n>=0) ||
+        saved.results?.[saved.index]?.number!==saved.rules[saved.index].number ||
+        saved.results[saved.index].status!=='未提交')) throw Error('Invalid recovery');
+    if ((saved.state === 'pending' && (saved.index || saved.retry || saved.recovery)) || saved.task) {
       if (!validRound(saved.round) ||
           !validTime(saved.ruleStartedAt) || saved.resultRound?.number !== saved.round.number ||
           !saved.rules.slice(0,saved.index).every((rule,i) =>
@@ -73,7 +80,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
             (saved.results[i].status === '快麦已受理' || isSkipped(saved.results[i].status)))) {
         throw Error('Invalid rule position');
       }
-      if (saved.retry) saved.message = busyMessage(saved.retry);
+      if (saved.retry && !saved.recovery && saved.state==='pending' && !saved.message?.includes('直至受理')) saved.message = busyMessage(saved.retry);
     }
     if (!validRound(saved.round)) delete saved.round;
     if (!validRound(saved.resultRound) || !validTime(saved.resultRound.finishedAt)) delete saved.resultRound;
@@ -85,6 +92,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
   }
 
   function canResume() {
+    if (plan?.state==='review' && plan.reviewStep==='preflight' && plan.recovery && !plan.task) return true;
     // Also recognize the last v0.4.99 read interruption. Never revive an unbound submission.
     return Boolean(plan?.state==='review' && plan.task && plan.reviewStep==='watch' &&
       (plan.readPaused===true || plan.message?.startsWith('已受理，进度待核实。快麦任务中心连续 3 次查询失败')));
@@ -96,6 +104,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
     const {mode, index, retry} = plan;
     return {state, nextAt, minutes, rules, message, results, round, resultRound, mode, index, retry,
       ...(plan.loginCheck==='pending' && state==='pending' && {loginRecheck:true}),
+      ...(plan.recovery && {recovery:plan.recovery}),
       ...(canResume() && {canResume:true}), ...(plan.readRetry && {readRetry:plan.readRetry}),
       byProgress:plan.byProgress, percent:plan.task?.percent, reviewAt:plan.reviewAt,
       reviewStep:plan.reviewStep, ruleStartedAt:plan.ruleStartedAt};
@@ -138,6 +147,23 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       return i === index ? row : {number:rule.number, status:'未处理'};
     });
     const next = {...active, results, resultRound:{...round, finishedAt}, retry:0};
+    delete next.recovery;
+    if (result.preflight) {
+      if (!Object.hasOwn(RECOVERY,result.preflight) || result.complete!==false || result.retry ||
+          result.task || result.linkTimeout || row.status!=='未提交') {
+        throw Error('提交前检查结果冲突，请先核对快麦任务。');
+      }
+      const code=result.preflight;
+      const recovery={chrome:0,account:0,...active.recovery,code};
+      const field=code.startsWith('CHROME_')?'chrome':'account';
+      const seconds=RECOVERY[code][recovery[field]];
+      const message='本条未提交。'+result.error;
+      if(stopping) return {...next,state:'cancelled',message:'已停止，本条未提交。'};
+      if(!seconds) return {...next,state:'review',reviewStep:'preflight',recovery,message};
+      recovery[field]++;
+      return {...next,state:'pending',recovery,retry:active.retry,nextAt:finishedAt+seconds*1000,
+        message:message+seconds+' 秒后重新检查当前规则（'+recovery[field]+'/'+RECOVERY[code].length+'）。'};
+    }
     if (result.linkTimeout === true) {
       // Only the pre-confirmation path may mark a rule as safe to skip.
       if (result.complete !== false || result.retry || result.task || row.status !== '未提交' ||
@@ -158,11 +184,9 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
         results[index] = {number, status:'未提交'};
         return {...next, state:'cancelled', message:'已停止上传。'};
       }
-      if (active.retry < MAX_RETRIES) {
-        const attempt = active.retry + 1;
-        return {...next, state:'pending', retry:attempt, nextAt:finishedAt + RETRY_MS, message:busyMessage(attempt)};
-      }
-      results[index] = {number,status:SKIPPED};
+      const attempt = active.retry + 1;
+      return {...next, state:'pending', retry:attempt, nextAt:finishedAt + RETRY_MS,
+        message:busyMessage(attempt)+(result.busyDetail||'')};
     } else if (result.complete !== true || row.status !== '快麦已受理') {
       return {...next, state:'review',reviewStep:row.status==='快麦已受理'?'bind':'submit', message:result.error || '上传结果待核实，请到快麦核对。'};
     }
@@ -250,7 +274,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       watchDone = checkTask();
       return watchDone;
     }
-    const startRound = plan.index === 0 && !plan.retry;
+    const startRound = plan.index === 0 && !plan.retry && !plan.recovery;
     const round = startRound ? {number:(plan.round?.number ?? 0) + 1, startedAt:instant} : plan.round;
     const active = {...plan, round, ruleStartedAt:instant,
       state:'running', message:'正在核对快麦会话和规则清单。'};
@@ -269,7 +293,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       }, {done:active.index,total:active.rules.length});
       final = afterRule(active, result);
     } catch (error) {
-      final = {...active, state:'review', message:error.message + ' 如已点击确定，请先到快麦核对。'};
+      final = {...active, recovery:undefined, state:'review', message:error.message + ' 如已点击确定，请先到快麦核对。'};
     }
     try {
       save(final);
@@ -299,14 +323,15 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       if (!session || !fingerprint || session!==plan.session || fingerprint!==plan.fingerprint)
         throw Error('快麦账号或规则清单已变化，请核对原任务。');
       return save({...plan,state:'pending',nextAt:now(),readRetry:0,readPaused:false,
+        ...(plan.recovery && {recovery:{code:plan.recovery.code,chrome:0,account:0}}),
         reviewStep:undefined,reviewAt:undefined,message:''});
     },
     updateInterval(value) {
       if (plan?.state !== 'pending' || plan.byProgress) throw Error('当前没有可调整的上传任务。');
       const minutes = parseInterval(value);
       if (minutes === plan.minutes) return status();
-      const nextAt = !plan.retry && validTime(plan.ruleStartedAt) ? Math.max(now(),plan.ruleStartedAt + minutes * 60_000) : plan.nextAt;
-      return save({...plan,minutes,nextAt,message:plan.retry ? plan.message : '间隔已更新。'});
+      const nextAt = !plan.retry && !plan.recovery && validTime(plan.ruleStartedAt) ? Math.max(now(),plan.ruleStartedAt + minutes * 60_000) : plan.nextAt;
+      return save({...plan,minutes,nextAt,message:plan.retry||plan.recovery ? plan.message : '间隔已更新。'});
     },
     cancel() {
       if (plan?.state === 'running') {
@@ -315,7 +340,7 @@ function createErpStockSchedule({file, execute, notify, now = Date.now, watch, s
       if (plan?.state !== 'pending') throw Error('当前没有等待执行的上传任务。');
       if (checking) stopWatch?.();
       const results = plan.results?.map(row=>row.status==='等待重试' ? {...row,status:'未提交'} : row);
-      return save({...plan, results, state:'cancelled', task:undefined, loginCheck:undefined, retry:0, readRetry:0, message:plan.task?'已停止跟进，快麦已受理的任务仍会继续。':undefined});
+      return save({...plan, results, state:'cancelled', task:undefined, recovery:undefined, loginCheck:undefined, retry:0, readRetry:0, message:plan.task?'已停止跟进，快麦已受理的任务仍会继续。':undefined});
     },
     runDue,
   };

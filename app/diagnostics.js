@@ -224,6 +224,13 @@ function setupDiagnostics({tools,request,toast}) {
     }
   });
   find('ops-refresh').addEventListener('click',refresh);
+  find('ops-export').addEventListener('click',async event=>{
+    const button=event.currentTarget;
+    button.disabled=true;
+    try{if(await request('ops-export'))toast('已保存本机诊断包，请核对内容后再分享。');}
+    catch(error){toast(error.message||'诊断包保存失败');}
+    finally{button.disabled=false;}
+  });
   find('ops-copy').addEventListener('click',()=>void copyReport());
   const clock = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
       day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
@@ -243,12 +250,12 @@ function setupDiagnostics({tools,request,toast}) {
     lines.push('库存规则循环 · '+(label[stock.state]||'待确认'));
     if (stock.review) {
       const review=stock.review;
-      const phase={watch:'跟进已受理任务',bind:'关联已受理任务',submit:'提交及核对'}[review.step];
+      const phase={watch:'跟进已受理任务',bind:'关联已受理任务',preflight:'提交前检查',submit:'提交及核对'}[review.step];
       lines.push([review.mode,review.position&&'队列第 '+review.position+' 条',
         review.number&&'规则编号 '+review.number,phase,review.percent!=null&&'最后进度 '+review.percent+'%']
         .filter(Boolean).join(' · '));
       if (review.reason) lines.push('暂停原因 · '+review.reason);
-      if (review.canResume) lines.push('读取规则后可继续跟进原任务。');
+      if (review.canResume) lines.push(review.step==='preflight'?'读取规则后可从本条继续上传。':'读取规则后可继续跟进原任务。');
       if (review.startedAt || review.at) lines.push([review.startedAt&&'本条开始 '+format(review.startedAt),
         review.at&&'暂停 '+format(review.at)].filter(Boolean).join(' · '));
     }
@@ -256,6 +263,7 @@ function setupDiagnostics({tools,request,toast}) {
     if (stock.next?.readRetry || stock.next?.loginRecheck) lines.push(stock.next.reason,'下次只读重查 · '+format(stock.next.at));
     else if (stock.next?.at) lines.push([stock.next.retry?'重试':'下次执行',format(stock.next.at),
       stock.next.number && '规则编号 '+stock.next.number].filter(Boolean).join(' · '));
+    if(stock.next?.retry && stock.next.reason)lines.push(stock.next.reason);
     if (stock.current) lines.push(`最近执行 第 ${stock.current.number} 轮 · 开始 ${format(stock.current.startedAt)}`);
     if (stock.counts) lines.push([
       stock.result ? `受理结果 第 ${stock.result.number} 轮 · 记录 ${format(stock.result.finishedAt)}` : '受理结果 旧记录未保存轮次和时间',
@@ -294,9 +302,9 @@ function setupDiagnostics({tools,request,toast}) {
 
   function eventText(row,details=false) {
     const trace=row.stock;
-    const outcome={recheck:'等待重查原任务',retry:'快麦忙，等待重试',accepted:'快麦已受理',watching:'已受理，跟进中',advanced:'已达到继续条件',
+    const outcome={recover:'未提交，等待复查',recheck:'等待重查原任务',retry:'快麦忙，等待重试',accepted:'快麦已受理',watching:'已受理，跟进中',advanced:'已达到继续条件',
       linkSkipped:'确认框超时，未提交，本轮跳过',skipped:'快麦忙，本轮跳过',review:'暂停待核对',cancelled:'已停止'}[trace?.outcome];
-    const phase={submit:'提交',bind:'关联任务',watch:'跟进进度'}[trace?.phase];
+    const phase={preflight:'提交前检查',submit:'提交',bind:'关联任务',watch:'跟进进度'}[trace?.phase];
     const line=[format(row.at),outcome||(row.ok?'已返回':'失败'),row.action,Number.isFinite(row.ms)&&row.ms+' ms',
       trace?.round&&'第 '+trace.round+' 轮',trace?.position&&'队列 '+trace.position+'/'+trace.total,
       trace?.number&&'规则 #'+trace.number,phase,trace?.byProgress?'80% 模式':trace?.minutes&&trace.minutes+' 分钟间隔',
@@ -306,8 +314,9 @@ function setupDiagnostics({tools,request,toast}) {
     if(!details) return line.join(' · ');
     const info=[row.version&&'v'+row.version, row.id&&'任务编号 '+row.id,
       Number.isFinite(row.ms)&&'开始 '+format(Date.parse(row.at)-row.ms),row.source].filter(Boolean);
-    return [line.join(' · '),row.message||row.error, row.trail?.length?'步骤 '+row.trail.join(' → '):row.step&&'最后进度 '+row.step,
-      stockPage(row.erpPage),info.join(' · ')].filter(Boolean).join('\n');
+    const sequence=row.timeline?.map(p=>'+'+p.offset+'ms '+p.label).join(' → ');
+    return [line.join(' · '),[row.kind,row.message||row.error||row.note].filter(Boolean).join(' · '),sequence?'过程 '+sequence:'',sequence?'': row.trail?.length?'步骤 '+row.trail.join(' → '):row.step&&'最后进度 '+row.step,
+      row.screen&&'界面快照 '+row.screen,stockPage(row.erpPage),info.join(' · ')].filter(Boolean).join('\n');
   }
 
   function projectText(group,detailed) {
@@ -326,6 +335,7 @@ function setupDiagnostics({tools,request,toast}) {
     }
     const latest=group.events[0];
     if(latest?.ok && !shown.has(latest.id)) lines.push('最近 '+eventText(latest),stockPage(latest.erpPage));
+    if(latest?.note && !group.notes.includes(latest.note))lines.push(latest.note);
     if(detailed) {
       const extra=group.events.filter(row=>row.ok && row!==latest && !shown.has(row.id));
       if(extra.length) lines.push('近期操作（从新到旧）',...extra.map(row=>eventText(row)));

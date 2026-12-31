@@ -24,6 +24,7 @@ async function check() {
     const rules=${JSON.stringify(rules)}; global.selections=[]; global.scheduled=null; let remembered=[];
     ipcMain.handle('fixture',(event,id,numbers,count)=>{
       let data=null;
+      if(id==='ops-export'){global.exported=true;data=true;}
       const progress=(action,done,phase,message)=>event.sender.send('fixture-progress',{
         tool:'erp-stock-rules',message,batch:{ruleBatch:{action,done,total:numbers.length,phase}}
       });
@@ -144,6 +145,8 @@ async function check() {
     await page.locator('[data-ops-view="machine"]').click();
     assert(await page.locator('#ops-summary').isVisible());
     await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.testSummary=text;}}}));
+    await page.locator('#ops-export').click();
+    assert.equal(await desktop.evaluate(()=>global.exported),true);
     await page.locator('#ops-copy').click();
     await page.waitForFunction(()=>Boolean(window.testSummary));
     const summary=await page.evaluate(()=>window.testSummary);

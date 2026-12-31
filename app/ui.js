@@ -473,6 +473,7 @@ function refreshErpRulesActions(locked){
  erpRuleField('schedule-save').hidden=once||tracking;
  const resume=erpRuleField('schedule-resume');
  resume.hidden=!erpSchedule?.canResume;
+ resume.textContent=erpSchedule?.recovery?'从本条继续上传':'继续跟进原任务';
  resume.disabled=locked||!erpRulesReady;
  erpRuleField('timing-hint').textContent=byProgress?
    '首条立即上传，每 5 秒查询快麦任务进度，达到 80% 后继续下一条。循环时按相同顺序从头开始。':(once?'本次只执行一轮。':
@@ -513,8 +514,8 @@ function renderErpSchedule(schedule){
   const index=schedule.index??0;
   const target=schedule.rules?.[index];
   const tracking=waiting&&schedule.percent!=null;
-  const starting=waiting&&!index&&!schedule.retry&&!tracking;
-  const label={pending:schedule.retry?'等待重试':starting?(schedule.round?'等待下一轮':'等待开始'):'等待下一条',running:'执行中',
+  const starting=waiting&&!index&&!schedule.retry&&!schedule.recovery&&!tracking;
+  const label={pending:schedule.retry||schedule.recovery?'等待重试':starting?(schedule.round?'等待下一轮':'等待开始'):'等待下一条',running:'执行中',
    stopping:'即将停止',review:'请核对结果',completed:'已完成',cancelled:'已停止',invalid:'循环记录异常'}[schedule.state];
   const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',
    day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
@@ -524,7 +525,7 @@ function renderErpSchedule(schedule){
   const current=target&&(waiting||schedule.state==='running'||schedule.state==='review')?(waiting&&!tracking&&!schedule.retry?'下一条 ':'当前 ')+target.number+' · '+target.name:'';
   const gap=schedule.byProgress?'进度达 80% 继续':schedule.minutes?'每 '+schedule.minutes+' 分钟一条':'';
   const paused=schedule.state==='review'&&schedule.percent!=null?'最后进度 '+schedule.percent+'%':'';
-  const resumeHint=schedule.canResume?'请先读取规则，再点击「继续跟进原任务」。':'';
+  const resumeHint=schedule.canResume?(schedule.recovery?'请读取规则核对账号，再点「从本条继续上传」。':'请先读取规则，再点击「继续跟进原任务」。'):'';
   status.textContent=[gap,tracking?'任务中心 '+schedule.percent+'%':label,round,current,paused,next,schedule.message,resumeHint].filter(Boolean).join(' · ');
   const results=new Map((schedule.results||[]).map(row=>[row.number,
     row.status==='确认框超时，未提交，本轮跳过' && row.linkIssues?.length
@@ -535,7 +536,7 @@ function renderErpSchedule(schedule){
   if(schedule.rules?.length){
    const active=schedule.state==='running'||schedule.state==='stopping';
    const done=active?index:[...results.values()].filter(value=>value==='快麦已受理').length;
-   const phase=schedule.retry&&waiting?'waiting':schedule.state==='review'?'stopped':schedule.state;
+   const phase=(schedule.retry||schedule.recovery)&&waiting?'waiting':schedule.state==='review'?'stopped':schedule.state;
    renderErpRuleProgress({action:'upload',total:schedule.rules.length,done,phase});
    erpRuleField('batch-label').textContent=starting&&results.size?'上一轮上传进度':'上传进度';
    if(tracking){

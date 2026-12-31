@@ -12,6 +12,7 @@ function runtimePaths(app,resourcesPath=process.resourcesPath){
 function runPython(paths,job,progress=()=>{},{label='总表'}={}){
  return new Promise((resolve,reject)=>{
   const child=spawn(paths.python,['-I','-B','-X','utf8','-u',paths.bridge],{windowsHide:true,stdio:['pipe','pipe','pipe']});
+  require('./ops-trace.cjs').observeChild(child,label);
   let pending='',bytes=0,stderr='',result,failed=false;
   const fail=error=>{if(failed)return;failed=true;clearTimeout(timer);child.kill();reject(error);};
   const timer=setTimeout(()=>fail(Error(label+'处理超时，请重试')),15*60*1000);
@@ -21,11 +22,11 @@ function runPython(paths,job,progress=()=>{},{label='总表'}={}){
    bytes+=Buffer.byteLength(chunk);if(bytes>64*1024*1024)return fail(Error(label+'返回的结果过大'));
    pending+=chunk;let end;
    while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end);pending=pending.slice(end+1);if(!line.trim())continue;
-    try{const message=JSON.parse(line);if(message.type==='progress')progress(message.data);else if(message.type==='result')result=message.data;}catch{return fail(Error(label+'处理程序返回了无效结果'));}
+    try{const message=JSON.parse(line);if(message.type==='progress'&&message.data?.diagnostic)require('./ops-trace.cjs').mark(message.data.diagnostic);else if(message.type==='progress')progress(message.data);else if(message.type==='result')result=message.data;}catch{return fail(Error(label+'处理程序返回了无效结果'));}
    }
   });
   child.stderr.on('data',chunk=>{stderr=(stderr+chunk).slice(-16000);});
-  child.on('close',code=>{clearTimeout(timer);if(failed)return;if(!result?.ok)return reject(Error(result?.error||stderr.trim()||`${label}处理程序退出（${code}）`));if(code!==0)return reject(Error(label+'处理未正常结束'));resolve(result.value);});
+  child.on('close',code=>{clearTimeout(timer);if(failed)return;if(!result?.ok)require('./ops-trace.cjs').mark(require('./ops-trace.cjs').traceFrames(stderr));if(!result?.ok)return reject(Error(result?.error||stderr.trim()||`${label}处理程序退出（${code}）`));if(code!==0)return reject(Error(label+'处理未正常结束'));resolve(result.value);});
   child.stdin.on('error',error=>{if(error.code!=='EPIPE')fail(error);});
   child.stdin.end(JSON.stringify(job));
  });

@@ -15,6 +15,7 @@ async function findChrome(){
 function runProcess(python,args,env,progress){
  return new Promise((resolve,reject)=>{
   const child=spawn(python,args,{env:{...process.env,...env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
+  require('./ops-trace.cjs').observeChild(child,'生意参谋');
   let tail='',pending='';
   const consume=chunk=>{tail=(tail+chunk).slice(-10000);pending+=chunk;const lines=pending.split(/\r?\n/);pending=lines.pop();for(const line of lines)if(line.trim())progress(line);};
   child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');child.stdout.on('data',consume);child.stderr.on('data',consume);

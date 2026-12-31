@@ -85,7 +85,7 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
   async function uploadOne(job, {done,total}) {
     const publish = message => progress(message, {ruleBatch:{action:'upload', total, done, phase:'running'}});
     publish('正在核对快麦会话和规则清单…');
-    return execute(job, data => publish(data.message));
+    return execute({...job,recoverBeforeSubmit:true}, data => publish(data.message));
   }
 
   let cancelFile;
@@ -163,7 +163,7 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
       const confirmation = await dialog.showMessageBox(win, {
         type:'question', buttons:['取消','确认上传'], defaultId:0, cancelId:0,
         message:'按顺序上传所选的 ' + selected.length + ' 条规则？',
-        detail:warning+(minutes==='progress'
+        detail:warning+'快麦忙时每 5 分钟重试同一条，直至受理或手动停止。\n'+(minutes==='progress'
           ? '本次只执行一轮，第一条立即开始，当前任务达到 80% 后继续下一条。\n\n'+describeRules(selected)
           : '本次只执行一轮，第一条立即开始，之后每隔 ' + minutes + ' 分钟执行下一条。\n\n' + describeRules(selected)),
       });
@@ -191,16 +191,16 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
       const current=prior.rules[prior.index];
       const mode=prior.mode==='once'?'本轮结束后停止。':'本轮结束后继续循环。';
       const answer=await dialog.showMessageBox(win,{
-        type:'question',buttons:['取消','继续跟进'],defaultId:0,cancelId:0,
-        message:'继续跟进第 '+prior.round.number+' 轮的「'+current.name+'」？',
-        detail:'先查询原任务，不重复提交当前规则。达到 80% 后按原队列继续上传。'+mode+
+        type:'question',buttons:['取消',prior.recovery?'从本条继续上传':'继续跟进'],defaultId:0,cancelId:0,
+        message:(prior.recovery?'从未提交的规则继续上传第 ':'继续跟进第 ')+prior.round.number+' 轮的「'+current.name+'」？',
+        detail:(prior.recovery?'将提交当前规则，按原队列继续，不重传前面的规则。':'先查询原任务，不重复提交当前规则。达到 80% 后按原队列继续上传。')+mode+
           '\n使用暂停时保存的顺序，不使用新勾选的规则。\n\n'+describeRules(prior.rules),
       });
       return answer.response===1 ? schedule.resume(catalog.fingerprint,catalog.session) : null;
     },
     cancelRetry() {
       const current = schedule.status();
-      if (!current?.retry || current.state !== 'pending') return false;
+      if ((!current?.retry && !current?.recovery) || current.state !== 'pending') return false;
       schedule.cancel();
       return true;
     },
@@ -217,7 +217,7 @@ function createErpStockRulesTool({app, win, dialog, shell, getCookies, progress,
         detail:[prior?.canResume?'将替换暂停的队列，从头上传，可能重复提交。若要续接，请取消并选择「继续跟进原任务」。':'',replacing ? '将替换当前任务，从第一条重新开始。' : '',
           minutes==='progress'?'立即开始，当前任务达到 80% 即执行下一条，最后一条达到 80% 后回到第一条。':
           '第一条立即开始，最后一条之后按相同间隔回到第一条，直到停止。',
-          '请保持电脑唤醒、工具箱运行及快麦登录。', describeRules(rules)].filter(Boolean).join('\n\n'),
+          '快麦任务忙时每 5 分钟重试当前规则，直至受理或停止。请保持电脑唤醒、工具箱运行及快麦登录。', describeRules(rules)].filter(Boolean).join('\n\n'),
       });
       if (result.response !== 1) return null;
       return schedule.schedule(minutes,rules,catalog.fingerprint,catalog.session);

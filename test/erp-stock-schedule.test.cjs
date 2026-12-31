@@ -109,7 +109,7 @@ test('continuous spacing wraps to the first rule, changes while waiting and neve
   assert.equal(resumed.isDue(),false);
 });
 
-test('five busy retries survive restart, skip just that rule, and reset for the next round',async t=>{
+test('busy retries keep the same rule across restarts until accepted',async t=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'stock-retry-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   let clock=start;
@@ -118,7 +118,7 @@ test('five busy retries survive restart, skip just that rule, and reset for the 
     const [number]=job.numbers;
     jobs.push(number);
     clock+=4000;
-    if(number===2)return {complete:false,rows:[{number,status:'等待重试'}],retry:{number,code:'20030013'}};
+    if(number===2 && jobs.length<=7)return {complete:false,rows:[{number,status:'等待重试'}],retry:{number,code:'20030013'}};
     return {complete:true,rows:[{number,status:'快麦已受理'}]};
   }};
   let schedule=createErpStockSchedule(options);
@@ -127,30 +127,31 @@ test('five busy retries survive restart, skip just that rule, and reset for the 
     const state=await schedule.runDue();
     assert.equal(state.nextAt,clock+5*minute);
     assert.equal(state.retry,retry);
-    assert.match(state.message,new RegExp(`第 ${retry}/5 次`));
+    assert.match(state.message,new RegExp(`第 ${retry} 次`));
     schedule=createErpStockSchedule(options);
     clock=state.nextAt-1;
     assert.equal(schedule.isDue(),false);
     clock++;
   }
-  const lastAttempt=clock;
-  const skipped=await schedule.runDue();
-  assert.equal(skipped.retry,0);
-  assert.equal(skipped.index,1);
-  assert.equal(skipped.results[0].status,'重试 5 次仍未受理，本轮跳过');
-  assert.equal(skipped.nextAt,lastAttempt+20*minute);
-  schedule=createErpStockSchedule(options);
-  clock=skipped.nextAt;
+  for(const retry of [6,7]){
+    const next=await schedule.runDue();
+    assert.equal(next.retry,retry);
+    assert.equal(next.index,0);
+    assert.equal(next.round.number,1);
+    assert.equal(next.nextAt,clock+5*minute);
+    schedule=createErpStockSchedule(options);
+    clock=next.nextAt;
+  }
+  const accepted=await schedule.runDue();
+  assert.equal(accepted.retry,0);
+  assert.equal(accepted.index,1);
+  clock=accepted.nextAt;
   const finished=await schedule.runDue();
-  assert.match(finished.message,/跳过 1 条/);
-  clock=finished.nextAt;
-  const next=await schedule.runDue();
-  assert.equal(next.retry,1);
-  assert.equal(next.round.number,2);
-  assert.deepEqual(jobs,[2,2,2,2,2,2,5,2]);
+  assert.equal(finished.index,0);
+  assert.deepEqual(jobs,[2,2,2,2,2,2,2,2,5]);
 });
 
-test('a round saved under the former two-retry limit continues with five',async t=>{
+test('a round saved under the former two-retry limit continues on the same rule',async t=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'stock-former-limit-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const file=path.join(root,'schedule.json');
@@ -165,9 +166,9 @@ test('a round saved under the former two-retry limit continues with five',async 
     ?{complete:false,rows:[{number:5,status:'等待重试'}],retry:{number:5,code:'20030013'}}
     :{complete:true,rows:[{number:5,status:'快麦已受理'}]}});
   assert.equal(schedule.status().state,'pending');
-  assert.match(schedule.status().message,/第 2\/5 次/);
+  assert.match(schedule.status().message,/第 2 次/);
   const waiting=await schedule.runDue();
-  assert.match(waiting.message,/第 3\/5 次/);
+  assert.match(waiting.message,/第 3 次/);
   busy=false;
   clock=waiting.nextAt;
   const finished=await schedule.runDue();
@@ -543,4 +544,63 @@ test('901 at 47% rechecks only the original accepted task once, even after resta
  clock+=minute;
  assert.equal(createErpStockSchedule(options).status().state,'cancelled');
  assert.deepEqual(uploads,[[2],[2]]);
+});
+
+test('Chrome and login recoveries persist, do not skip, and require verified explicit resume on exhaustion',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'stock-recover-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ let clock=start, code;
+ const calls=[];
+ const options={file:path.join(root,'plan.json'),now:()=>clock,notify:()=>{},execute:async({numbers:[number]})=>{
+   calls.push(number);
+   if(code)return {complete:false,rows:[{number,status:'未提交'}],preflight:code,error:'暂时不可用'};
+   return {complete:true,rows:[{number,status:'快麦已受理'}]};
+ }};
+ let s=createErpStockSchedule(options);
+ s.schedule(10,[...rules,{...rules[0],number:17}],'catalog','account');
+ clock=(await s.runDue()).nextAt;
+ for(const [failure,seconds] of [['CHROME_TIMEOUT',15],['CHROME_LOCK',30],['CHROME_START',60],['ACCOUNT_LOGIN',60]]){
+   code=failure;
+   const next=await s.runDue();
+   assert.equal(next.nextAt,clock+seconds*1000);
+   assert.equal(next.index,1);
+   assert.equal(next.results[0].status,'快麦已受理');
+   s=createErpStockSchedule(options);
+   assert.equal(s.isDue(),false);
+   clock=next.nextAt;
+ }
+ const stopped=await s.runDue();
+ assert.equal(stopped.state,'review');
+ assert.equal(stopped.canResume,true);
+ assert.equal(stopped.reviewStep,'preflight');
+ s=createErpStockSchedule(options);
+ assert.throws(()=>s.resume('catalog','changed'),/变化/);
+ assert.throws(()=>s.resume('changed','account'),/变化/);
+ s.resume('catalog','account');
+ code=null;
+ const result=await s.runDue();
+ assert.equal(result.index,0);
+ assert.equal(result.round.number,1);
+ assert.deepEqual(calls,[2,17,17,17,17,17,17]);
+});
+
+test('no retry on conflicting evidence, no extra round after startup failure, stop cancels waiting',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'stock-startup-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ let clock=start, status='未提交';
+ const options={file:path.join(root,'plan.json'),now:()=>clock,notify:()=>{},execute:async()=>({
+  complete:false,rows:[{number:2,status}],preflight:'CHROME_TIMEOUT',error:'超时'})};
+ const s=createErpStockSchedule(options);
+ s.schedule(10,rules,'catalog','account');
+ clock=(await s.runDue()).nextAt;
+ status='快麦已受理';
+ const stopped=await s.runDue();
+ assert.equal(stopped.state,'review');
+ assert.equal(stopped.round.number,1);
+ assert.ok(!stopped.canResume);
+ status='未提交';
+ s.schedule(10,rules,'catalog','account');
+ clock=(await s.runDue()).nextAt;
+ s.cancel();
+ assert.equal(createErpStockSchedule(options).isDue(),false);
 });

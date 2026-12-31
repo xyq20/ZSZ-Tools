@@ -24,7 +24,11 @@ function createTaobaoStockTool({app,win,dialog,shell,progress,runner=spawn,
  function receive(line){
   let event;
   try{event=JSON.parse(line);}catch{return;}
-  if(event.kind==='progress'){progress(event.message);return;}
+  if(event.kind==='progress'){
+   const request=pending.get(event.request_id) || (pending.size===1?pending.values().next().value:null);
+   if(request)request.report(event.message);
+   return;
+  }
   const request=pending.get(event.request_id);if(!request)return;
   pending.delete(event.request_id);
   if(event.kind==='error')request.reject(Error(event.message||'库存同步未完成'));
@@ -56,7 +60,10 @@ function createTaobaoStockTool({app,win,dialog,shell,progress,runner=spawn,
   worker.stderr.setEncoding('utf8');
   worker.stderr.on('data',chunk=>{
    const line=String(chunk).trim();
-   if(line)progress('库存同步运行中…');
+   if(line && pending.size===1){
+    const frames=require('./ops-trace.cjs').traceFrames(line);
+    pending.values().next().value.report('库存同步运行中…'+frames);
+   }
   });
   worker.stdin.on?.('error',()=>disconnect('库存进程连接已断开，请重试'));
   worker.on('error',()=>disconnect('无法启动库存同步运行环境，请检查工具箱安装'));
@@ -75,7 +82,11 @@ function createTaobaoStockTool({app,win,dialog,shell,progress,runner=spawn,
     failPending('二店登录响应超时，请检查浏览器和网络后重试');
     current.kill();
    },loginTimeoutMs):null;
+   const ops=require('./ops-trace.cjs');
+   const owner=ops.context.getStore();
+   ops.mark('库存组件 · '+action);
    pending.set(id,{
+    report:message=>ops.context.run(owner,()=>progress(message)),
     resolve:data=>{clearTimeout(timer);resolve(data);},
     reject:error=>{clearTimeout(timer);reject(error);}
    });

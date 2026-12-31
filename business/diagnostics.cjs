@@ -48,6 +48,10 @@ const HOME_RULES = [
 ];
 // Every pattern is linear: key names are anchored at an identifier start and bounded, so no input can make them backtrack.
 const RULES = [
+  [/\b(https?:\/\/)[^\s\/@]+@/gi, '$1[凭据已隐藏]@'],
+  [/(https?:\/\/[^\s?#"']+)[?#][^\s"']+/gi, '$1?[参数已隐藏]'],
+  [/(?<![\w.+-])[\w.+-]{1,128}@[\w.-]{1,255}\.[a-z]{2,32}\b/gi,'[邮箱已隐藏]'],
+  [/(?:密码|口令|密钥|验证码|授权码)\s*[:：=]\s*[^\s，。；]+/g,'[凭据已隐藏]'],
   [/(?:https?:(?:\\{0,2}\/){2})?(?:open\.(?:feishu\.cn|larksuite\.com))?\\{0,2}\/open-apis\\{0,2}\/bot\\{0,2}\/v2\\{0,2}\/hook\\{0,2}\/[\w-]+/gi, '[飞书Webhook已隐藏]'],
   [/\b((?:proxy-)?authorization)["']?\s*[:=][^\r\n]*/gi, '$1=[已隐藏]'],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [已隐藏]'],
@@ -184,8 +188,8 @@ function stockTrace(value) {
     const issues=value.linkIssues.slice(0,2).filter(text=>typeof text==='string' && linkCategory.test(text));
     if (issues.length) trace.linkIssues=issues;
   }
-  if (['submit','watch','bind'].includes(value.phase)) trace.phase=value.phase;
-  if (['retry','recheck','accepted','watching','advanced','skipped','linkSkipped','review','cancelled'].includes(value.outcome)) trace.outcome=value.outcome;
+  if (['submit','watch','bind','preflight'].includes(value.phase)) trace.phase=value.phase;
+  if (['retry','recheck','recover','accepted','watching','advanced','skipped','linkSkipped','review','cancelled'].includes(value.outcome)) trace.outcome=value.outcome;
   if (typeof value.byProgress==='boolean') trace.byProgress=value.byProgress;
   if (value.nextAt && iso(value.nextAt)) trace.nextAt=iso(value.nextAt);
   if (typeof value.accepted==='boolean') trace.accepted=value.accepted;
@@ -198,14 +202,14 @@ function stockRunEvidence(before, after) {
   const tracking=before.percent!=null;
   const row=after.results?.[index];
   const matches=row?.number===number && after.round && after.round.number===after.resultRound?.number;
-  const retry=after.state==='pending' && after.retry>0;
+  const retry=after.state==='pending' && !after.recovery && after.retry>0;
   const recheck=after.state==='pending' && (after.loginRecheck || after.readRetry>0);
-  const outcome=after.state==='review'?'review':after.state==='cancelled'?'cancelled':recheck?'recheck':retry?'retry':
+  const outcome=after.state==='review'?'review':after.state==='cancelled'?'cancelled':recheck?'recheck':after.recovery?'recover':retry?'retry':
     matches && row.status?.includes('跳过')?(row.linkIssues?.length?'linkSkipped':'skipped'):after.percent!=null?'watching':
     tracking?'advanced':matches && row.status==='快麦已受理'?'accepted':undefined;
   return stockTrace({number,position:index+1,total:before.rules?.length,round:after.round?.number,
     linkIssues:matches && !tracking ? row.linkIssues : undefined,
-    phase:tracking?'watch':after.reviewStep||'submit',outcome,byProgress:before.byProgress,
+    phase:tracking?'watch':after.recovery?'preflight':after.reviewStep||'submit',outcome,byProgress:before.byProgress,
     minutes:before.minutes,readRetry:after.readRetry||before.readRetry,retry:retry?after.retry:before.retry,percent:matches?row.percent:null,
     accepted:matches && row.status==='快麦已受理'?true:undefined,
     nextAt:after.state==='pending' && (after.percent==null || recheck)?after.nextAt:null});
@@ -239,7 +243,13 @@ function groupHistory(rows) {
   });
 }
 
-function createActivity({directory, version, redact = createRedactor(), persist = true, limit = 40, maxBytes = 256 * KB,
+function pageSummary(values){
+  if(!Array.isArray(values)||values.length!==8||!values.every(n=>Number.isSafeInteger(n)&&n>=0&&n<1000000))return '';
+  const [w,h,buttons,disabled,checked,rows,progress,dialogs]=values;
+  return `${w}×${h} · 按钮 ${buttons}（禁用 ${disabled}）· 已选 ${checked} · 表格行 ${rows} · 进度条 ${progress} · 对话框 ${dialogs}`;
+}
+
+function createActivity({directory, version, capture, redact = createRedactor(), persist = true, limit = 40, maxBytes = 256 * KB,
   fs = require('node:fs/promises')} = {}) {
   const entries = [];
   const enabled = Boolean(persist && directory);
@@ -249,6 +259,11 @@ function createActivity({directory, version, redact = createRedactor(), persist 
   const clean = (text, max) => { try { return redact(text, max); } catch { return ''; } };
   let queue = Promise.resolve();
 
+  function points(timeline){
+    if(!Array.isArray(timeline))return [];
+    return timeline.slice(-32).filter(p=>Number.isSafeInteger(p?.offset)&&p.offset>=0&&typeof p.label==='string')
+      .map(p=>({offset:p.offset,label:clean(p.label,180)}));
+  }
   const folder=enabled?nodePath.join(directory,'projects'):null;
   const projectFile=(tool,old=false)=>nodePath.join(folder,tool+(old?'.1':'')+'.jsonl');
   let writeFailed=false;
@@ -259,8 +274,19 @@ function createActivity({directory, version, redact = createRedactor(), persist 
     await fs.appendFile(target, line, {mode: 0o600});
   }
 
+  // Keep a separate, bounded journal so a crash cannot erase the last observed step.
+  function checkpoint({tool,action,id,started,timeline}) {
+    if(!enabled||QUIET_SUCCESS.has(action)||!TOOL_PREFIXES.includes(tool))return;
+    const last=points(timeline).at(-1);
+    if(!last)return;
+    const line=JSON.stringify({at:new Date(started+last.offset).toISOString(),id,tool,action,version,
+      step:last.label,ms:last.offset})+'\n';
+    queue=queue.then(()=>append(projectFile(tool+'.steps'),projectFile(tool+'.steps',true),line))
+      .catch(()=>{writeFailed=true;});
+  }
+
   // Never receives IPC arguments: callers pass only names, outcome and timing.
-  function record({action, tool, ok, ms, error, step, code, erpPage, stock, stack, trail} = {}) {
+  function record({action, tool, ok, ms, error, step, code, erpPage, stock, stack, trail, timeline, kind, id} = {}) {
     try {
       const name = String(action ?? '').slice(0, 80);
       if (ok && QUIET_SUCCESS.has(name)) return;
@@ -270,10 +296,13 @@ function createActivity({directory, version, redact = createRedactor(), persist 
       if (page) entry.erpPage = page;
       if (version) entry.version=clean(version,30);
       if (entry.tool==='erp-stock-rules' && stock) entry.stock=stockTrace(stock);
-      entry.id = require('node:crypto').randomUUID();
+      entry.id = /^[0-9a-f-]{36}$/i.test(id) ? id : require('node:crypto').randomUUID();
+      if(timeline?.length)entry.timeline=points(timeline);
+      if(kind)entry.kind=clean(kind,60);
+      if(entry.ok && error && entry.stock?.outcome==='retry')entry.note=clean(error,300);
       if (!entry.ok) {
         const frames=String(stack||'').split('\n').slice(1).map(line=>line.match(/[/\\]([\w.-]+\.[cm]?js:\d+:\d+)\)?$/)?.[1]).filter(Boolean);
-        if (frames.length) entry.source=frames.slice(0,3).join(' ← ');
+        if (frames.length) entry.source=frames.slice(0,6).join(' ← ');
         if (trail?.length) entry.trail=trail.slice(-4).map(item=>clean(item,140));
         entry.error = clean(error == null ? '' : String(error), 900);
         if (step) entry.step = clean(step,180);
@@ -284,10 +313,15 @@ function createActivity({directory, version, redact = createRedactor(), persist 
       if (enabled) {
         const key=TOOL_PREFIXES.includes(entry.tool)?entry.tool:'toolkit';
         const {error: message, ok, ...fields}=entry;
-        const line=JSON.stringify({...fields,ok,message})+'\n';
+        const state=!ok && capture ? waitUpTo(Promise.resolve().then(()=>capture(key)).catch(()=>null),750,null) : null;
         const failed=()=>{writeFailed=true;};
-        queue=queue.then(()=>append(projectFile(key),projectFile(key,true),line)).catch(failed);
-        if (!ok) queue=queue.then(()=>append(file,previous,JSON.stringify({...fields,message})+'\n')).catch(failed);
+        queue=queue.then(async()=>{
+          const screen=pageSummary(await state);
+          if(screen)fields.screen=entry.screen=screen;
+          const line=JSON.stringify({...fields,ok,message})+'\n';
+          await append(projectFile(key),projectFile(key,true),line).catch(failed);
+          if(!ok)await append(file,previous,JSON.stringify({...fields,message})+'\n');
+        }).catch(failed);
       }
     } catch {writeFailed=true;}
   }
@@ -307,7 +341,9 @@ function createActivity({directory, version, redact = createRedactor(), persist 
         const page = tool === 'erp-stock-rules' && erpPageEvidence(value.erpPage);
         result.push({at, action: String(value.action ?? '').slice(0, 80), tool,
           ...(page && {erpPage:page}),
-          ...(history && {ok:value.ok===true,version:clean(value.version,30),source:clean(value.source,160),
+          ...(history && {ok:value.ok===true,version:clean(value.version,30),source:clean(value.source,320),
+            ...(value.timeline && {timeline:points(value.timeline)}),
+            ...(value.screen && {screen:clean(value.screen,180)}),...(value.kind && {kind:clean(value.kind,60)}),...(value.note && {note:clean(value.note,300)}),
             ...(tool==='erp-stock-rules' && value.stock && {stock:stockTrace(value.stock)}),
             ...(Array.isArray(value.trail) && {trail:value.trail.slice(-4).map(item=>clean(item,140))})}),
           id: clean(value.id,64), step:clean(value.step,180), code:clean(value.code,64),
@@ -338,7 +374,30 @@ function createActivity({directory, version, redact = createRedactor(), persist 
     }));
     return {projects:groupHistory([...recent(),...files.flat()]),incomplete};
   }
-  return {record, recent, errors, history, flush: () => queue};
+  async function archive(){
+    await waitUpTo(queue,1500);
+    const projects=[];
+    let incomplete=writeFailed;
+    for(const tool of [...TOOL_PREFIXES,'toolkit']){
+      async function read(key){
+        const rows=[];
+        for(const old of [true,false]){
+          try{rows.push(...parse(await io.readTail(projectFile(key,old),maxBytes),true).reverse());}
+          catch(error){if(error.code!=='ENOENT')incomplete=true;}
+        }
+        return rows.filter(row=>row.tool===tool);
+      }
+      const events=enabled?await read(tool):recent().filter(r=>r.tool===tool);
+      const stages=enabled?await read(tool+'.steps'):[];
+      const last=new Map(stages.map(e=>[e.id,e]));
+      for(const row of events)last.delete(row.id);
+      const unfinished=[...last.values()].filter(e=>!events.length||e.at>=events[0].at).slice(-12)
+        .map(({at,id,step,action,ms,version})=>({at,id,step,action,ms,version}));
+      if(events.length||unfinished.length)projects.push({tool,events,unfinished});
+    }
+    return {projects,incomplete};
+  }
+  return {record, checkpoint, archive, recent, errors, history, flush: () => queue};
 }
 
 // ---------------------------------------------------------------- read-only IPC
@@ -796,7 +855,9 @@ function createDiagnostics({app, safeStorage, sessions = {}, passiveCredentials 
       number:numberOrNull(record.rules?.[record.index]?.number)}
       : state === 'pending' ? {
       at:iso(record.nextAt), number:numberOrNull(record.rules?.[record.index]?.number),
-      retry:Boolean(record.retry),
+      retry:Boolean(record.retry || record.recovery),
+      ...(record.recovery && {reason:clean(record.message,300)}),
+      ...(record.retry && !record.recovery && {reason:clean(record.message,300)}),
     } : null;
     const evidence = {state, current, result, counts, next};
     if (state === 'review') {

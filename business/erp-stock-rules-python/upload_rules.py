@@ -41,6 +41,32 @@ class PersonNeeded(RuntimeError):
     """The ERP shows a page that needs a person, so a browser without a window cannot continue."""
 
 
+class LoginPage(PersonNeeded):
+    """A login page was visible before accessing the rules."""
+
+
+class PreflightError(RuntimeError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+def launch_failure(exc):
+    # Browser logs can include arguments, local paths and credentials. Keep only fixed indicators.
+    text = str(exc).lower()
+    if any(x in text for x in ("processsingleton", "singletonlock", "profile in use", "user data directory is already in use")):
+        return PreflightError("CHROME_LOCK", "Chrome 专用档案被占用（ProcessSingleton）。")
+    if "executable doesn't exist" in text or "distribution 'chrome' is not found" in text:
+        return PreflightError("CHROME_MISSING", "找不到 Chrome 程序，请检查安装。")
+    if any(x in text for x in ("access is denied", "eacces", "permission denied")):
+        return PreflightError("CHROME_DENIED", "启动 Chrome 时访问被拒绝。")
+    if isinstance(exc, TimeoutError) or "timeout" in text:
+        return PreflightError("CHROME_TIMEOUT", "Chrome 启动超时（45 秒）。")
+    exit_code = re.search(r"exitcode=(-?[0-9]{1,12})", text)
+    detail = f"退出码 {exit_code[1]}" if exit_code else task_error_detail(exc)
+    return PreflightError("CHROME_START", f"Chrome 启动失败（{type(exc).__name__} · {detail}）。")
+
+
 class SessionRejected(PersonNeeded):
     """ERP business code 901 during a read, distinct from a login page or access denial."""
 
@@ -166,12 +192,12 @@ def open_browser(profile=None, announce=print, *, background=False):
         try:
             context = playwright.chromium.launch_persistent_context(
                 profile,
-                channel="chrome",
+                channel="chrome", timeout=45_000,
                 ignore_default_args=["--use-mock-keychain", "--password-store=basic", "about:blank"],
                 **view,
             )
         except Error as exc:
-            raise RuntimeError("无法打开快麦专用 Chrome。请检查 Chrome 是否已安装，以及快麦专用窗口是否正被其他任务占用。") from exc
+            raise launch_failure(exc) from exc
         # Playwright closes Chrome when this block ends. On macOS, Chrome starts its updater after about 19 seconds,
         # and context.close() would wait for the updater without a limit.
         page, _ = browser_page(context, owns_browser=True)
@@ -278,7 +304,7 @@ def reach_rules_page(page, announce=print, saved_cookies=(), *, allow_login=True
                     login_reuse = "required"
                     report(parts, "login")
                     if not allow_login:
-                        raise PersonNeeded("快麦需要重新登录。请点击‘读取规则’，在专用 Chrome 登录后核对当前账号。")
+                        raise LoginPage("快麦需要重新登录。请点击‘读取规则’，在专用 Chrome 登录后核对当前账号。")
                     if not tried_saved_login:
                         fields = page.locator("#login-company,#login-account,#login-password")
                         if fields.evaluate_all("fields => fields.length === 3 && fields.every(e => e.value.trim())"):
@@ -407,28 +433,40 @@ def read_account(page):
     # Ask the ERP for the authenticated account. Browser cookies can rotate
     # during a valid session. Only the identifiers leave the page context.
     try:
-        account = page.evaluate("""
+        info = page.evaluate("""
             async ({endpoint, origin}) => {
-                if (location.origin !== origin) return null;
-                const response = await fetch(endpoint, {
-                    cache: 'no-store', mode: 'same-origin', credentials: 'same-origin',
-                    redirect: 'error', signal: AbortSignal.timeout(8000),
-                    headers: {'X-Requested-With': 'XMLHttpRequest'}
-                });
-                if (!response.ok) return null;
-                const {result, data} = await response.json();
-                const positiveId = value =>
-                    (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) ||
-                    (typeof value === 'string' && /^[1-9][0-9]*$/.test(value));
-                if (result !== 1 || !positiveId(data?.companyId) || !positiveId(data?.id)) return null;
-                return [String(data.companyId), String(data.id)];
+                if (location.origin !== origin) return {changed:true};
+                const r = await fetch(endpoint, {cache:'no-store', mode:'same-origin', credentials:'same-origin',
+                    redirect:'error', signal:AbortSignal.timeout(8000), headers:{'X-Requested-With':'XMLHttpRequest'}});
+                if (!r.ok) return {status:r.status};
+                let json;
+                try { json=await r.json(); } catch { return {status:r.status, invalid:true}; }
+                const code = /^-?[0-9]{1,9}$/.test(String(json?.result)) ? Number(json.result) : null;
+                const valid = x => typeof x==='number' ? Number.isSafeInteger(x)&&x>0 :
+                    typeof x==='string' && /^[1-9][0-9]*$/.test(x);
+                const data=json?.data;
+                const account=json?.result===1 && valid(data?.companyId) && valid(data?.id) ?
+                    [String(data.companyId), String(data.id)] : null;
+                return {status:r.status,code,account};
             }
         """, {"endpoint": ACCOUNT_REQUEST, "origin": f"https://{origin.hostname}"})
-    except Error:
-        raise RuntimeError("暂时无法从快麦核对当前账号，已暂停提交。请重新读取规则。") from None
-    if account is None:
-        raise RuntimeError("快麦未返回有效的账号信息，已暂停提交。请重新读取规则并确认登录。")
-    return account
+    except Error as exc:
+        raise PreflightError("ACCOUNT_READ", f"账号接口读取失败（{origin.hostname} · {task_error_detail(exc)}）。") from exc
+    if info.get("changed"):
+        raise RuntimeError("读取账号时快麦站点变化，请重新读取规则。")
+    if info.get("account"):
+        return info["account"]
+    status, code = info["status"], info.get("code")
+    detail = f"{origin.hostname} · 账号接口 · HTTP {status}"
+    if code is not None:
+        detail += f" · 业务码 {code}"
+    if info.get("invalid"):
+        detail += " · 响应不是 JSON"
+    if status == 403:
+        raise PreflightError("ACCOUNT_DENIED", f"快麦拒绝访问（{detail}），请检查权限。")
+    if status == 401 or code == 901:
+        raise PreflightError("ACCOUNT_LOGIN", f"快麦要求重新登录（{detail}）。")
+    raise PreflightError("ACCOUNT_READ", f"快麦未返回有效的账号信息（{detail}），请核对登录。")
 
 
 def account_fingerprint(account, *, legacy_host=None):
@@ -854,10 +892,11 @@ def watch_once(job, report):
                 page.close()
 
 
-def confirm_upload(page, dialog, success, capacity_alert):
+def confirm_upload(page, dialog, success, capacity_alert, trace):
     with page.expect_response(lambda response: matches_request(response, UPLOAD_REQUEST), timeout=20_000) as waiting:
         dialog.get_by_role("button", name="确定", exact=True).click(timeout=5000)
     response = waiting.value
+    trace(f"上传接口 HTTP {response.status}，等待受理提示")
     if response.ok:
         expect(success.or_(capacity_alert).first).to_be_visible(timeout=10_000)
     else:
@@ -879,7 +918,7 @@ def remaining_rows(selected, start):
     return [{"number": number, "status": "未处理"} for number, _ in selected[start:]]
 
 
-def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, expected_catalog=None, on_row=None, track=False):
+def run_batch(panel, selected, current_page, columns, preview, announce=print, *, expected_session=None, expected_catalog=None, on_row=None, track=False, trace=lambda *_: None):
     page = panel.page
     success = page.locator(".el-message--success:visible").get_by_text("操作成功", exact=True)
     capacity_alert = page.get_by_role("dialog").filter(
@@ -911,6 +950,7 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
             nonlocal request_seen
             if urlsplit(request.url).path == UPLOAD_REQUEST:
                 request_seen = True
+                trace("已观察到上传请求")
 
         def check_request():
             if request_seen:
@@ -920,8 +960,10 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
         try:
             expect(success).to_have_count(0, timeout=8000)
             current_page = go_to_page(panel, current_page, rule.page_number)
+            trace("定位上传按钮，等待确认框")
             panel, columns, dialog = open_rule(panel, rule, columns, number, expected_session,
                                                expected_catalog, announce, issues, check_request)
+            trace("已定位确认框，核对账号")
             if expected_session is not None and session_fingerprint(page) != expected_session:
                 raise RuntimeError("快麦登录账号已变化，请重新读取规则。")
             check_request()
@@ -936,7 +978,8 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
                         raise RuntimeError("提交前快麦账号已变化。")
                 check_request()
                 confirmation_started = True
-                if not confirm_upload(page, dialog, success, capacity_alert):
+                trace("准备点击确定")
+                if not confirm_upload(page, dialog, success, capacity_alert, trace):
                     busy_row = {"number": number, "status": "等待重试"}
                     if issues:
                         busy_row["linkIssues"] = issues.copy()
@@ -955,9 +998,13 @@ def run_batch(panel, selected, current_page, columns, preview, announce=print, *
                             "error": "已受理，进度待核实。" + str(exc).splitlines()[0]}
         except (Error, AssertionError, RuntimeError, KeyboardInterrupt) as exc:
             uncertain = confirmation_started or request_seen
+            trace(f"确认已开始={confirmation_started} · 已观察到请求={request_seen}", exc)
             status = "结果待核实" if uncertain else "未提交"
             record(number, rule, status)
             results.extend(remaining_rows(selected, index + 1))
+            if not uncertain and isinstance(exc, (PreflightError, SessionRejected)) and len(selected) == 1:
+                return {"complete": False, "rows": results, "error": str(exc),
+                        "preflight": getattr(exc, "code", "ACCOUNT_LOGIN")}
             if isinstance(exc, LinkTimeout) and not uncertain:
                 return {"complete": False, "rows": results, "linkTimeout": True,
                         "error": "刷新后仍无法打开上传确认框，未提交（" + " → ".join(issues) + "）。"}

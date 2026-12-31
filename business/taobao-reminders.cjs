@@ -50,6 +50,7 @@ function runPython(python, script, flags, env, settings, onProgress) {
       env: {...process.env, ...env}, windowsHide: true, timeout: onProgress ? 3600_000 : 900_000,
       stdio: [settings ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
+  require('./ops-trace.cjs').observeChild(child,'淘宝提醒');
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', text => {
       stdout += text;
